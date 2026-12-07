@@ -11,7 +11,6 @@ final class ResultModel: ObservableObject {
     @Published var messages: [Message] = []
     @Published var isLoading = true
     @Published var errorText: String?
-    @Published var thumbnail: NSImage?
     @Published var maxBodyHeight: CGFloat = 420
 
     var onSend: ((String) -> Void)?
@@ -36,6 +35,52 @@ final class ResultModel: ObservableObject {
     }
 }
 
+// MARK: - Palette
+
+private extension Color {
+    /// Claude's terracotta.
+    static let claude = Color(red: 0.851, green: 0.467, blue: 0.341)
+}
+
+private let chromaticColors: [Color] = [
+    Color(red: 0.27, green: 0.60, blue: 1.0), Color(red: 0.62, green: 0.44, blue: 1.0),
+    Color(red: 1.0, green: 0.42, blue: 0.72), Color(red: 1.0, green: 0.68, blue: 0.36),
+]
+
+/// The Claude mark for the header. It is read from the Claude app installed on this
+/// Mac rather than bundled, so the logo itself never ships with this project. Without
+/// the app, a plain spark on Claude's colour stands in.
+private enum ClaudeLogo {
+    static let appIcon: NSImage? = {
+        let identifiers = ["com.anthropic.claudefordesktop", "com.anthropic.claude"]
+        guard let url = identifiers.lazy.compactMap({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }).first else {
+            return nil
+        }
+        return NSWorkspace.shared.icon(forFile: url.path)
+    }()
+}
+
+private struct ClaudeMark: View {
+    var size: CGFloat = 28
+
+    var body: some View {
+        if let icon = ClaudeLogo.appIcon {
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: size, height: size)
+        } else {
+            RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                .fill(Color.claude)
+                .frame(width: size * 0.84, height: size * 0.84)
+                .overlay(Image(systemName: "sparkle").font(.system(size: size * 0.46, weight: .semibold)).foregroundStyle(.white))
+                .frame(width: size, height: size)
+        }
+    }
+}
+
+// MARK: - Popover content
+
 private struct HeightKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
@@ -53,16 +98,16 @@ struct ResultView: View {
     @State private var copied = false
     @FocusState private var followUpFocused: Bool
 
-    static let cornerRadius: CGFloat = 14
+    static let cornerRadius: CGFloat = 20
 
     var body: some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 header
-                Divider().opacity(0.6)
-                    .overlay(LoadingBar().opacity(model.isLoading ? 1 : 0).animation(.easeOut(duration: 0.3), value: model.isLoading))
+                LoadingBar()
+                    .opacity(model.isLoading ? 1 : 0)
+                    .animation(.easeOut(duration: 0.3), value: model.isLoading)
                 conversation
-                Divider().opacity(0.6)
                 followUp
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -72,70 +117,64 @@ struct ResultView: View {
             Spacer(minLength: 0)
         }
         .overlay(
+            // A lit top edge that fades down the sides, like the rim of a pane of glass.
             RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                .strokeBorder(LinearGradient(colors: [Color.white.opacity(0.42), Color.primary.opacity(0.10)],
+                                             startPoint: .top, endPoint: .bottom), lineWidth: 1)
+                .allowsHitTesting(false)
         )
         .onPreferenceChange(HeightKey.self) { model.onHeight?($0) }
         .onAppear { followUpFocused = true }
     }
 
     private var header: some View {
-        HStack(spacing: 9) {
-            if let thumbnail = model.thumbnail {
-                Image(nsImage: thumbnail)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: 34, height: 26)
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Color.primary.opacity(0.15)))
-            } else {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(Color.primary.opacity(0.07))
-                    .frame(width: 34, height: 26)
-            }
-            VStack(alignment: .leading, spacing: 0) {
-                Text("Claude").font(.system(size: 12.5, weight: .semibold))
-                Text(ClaudeSession.modelLabel).font(.system(size: 10.5)).foregroundStyle(.secondary)
+        HStack(spacing: 10) {
+            ClaudeMark()
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Claude").font(.system(size: 13.5, weight: .semibold))
+                Text(ClaudeSession.modelLabel).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
             }
             Spacer()
-            iconButton(copied ? "checkmark" : "doc.on.doc", help: "Copy answer") {
+            Button {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(model.lastAnswer, forType: .string)
                 copied = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+            } label: {
+                Image(systemName: copied ? "checkmark" : "square.on.square")
+                    .contentTransition(.symbolEffect(.replace))
             }
+            .buttonStyle(HeaderButtonStyle(tint: copied ? .green : nil))
             .disabled(model.lastAnswer.isEmpty)
-            iconButton("xmark", help: "Close (Esc)") { model.onClose?() }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-    }
+            .help("Copy answer")
 
-    private func iconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 11.5, weight: .medium))
-                .frame(width: 24, height: 24)
-                .background(Circle().fill(Color.primary.opacity(0.07)))
-                .contentShape(Circle())
+            Button { model.onClose?() } label: { Image(systemName: "xmark") }
+                .buttonStyle(HeaderButtonStyle())
+                .help("Close (Esc)")
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
-        .help(help)
+        .padding(.leading, 14)
+        .padding(.trailing, 12)
+        .padding(.top, 12)
+        .padding(.bottom, 9)
     }
 
     private var conversation: some View {
         ScrollViewReader { scroll in
             ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 13) {
                     ForEach(model.messages) { message in
                         if message.isUser {
                             Text(message.text)
                                 .font(.system(size: 13))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color.primary.opacity(0.08)))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 7)
+                                .background(
+                                    UnevenRoundedRectangle(topLeadingRadius: 13, bottomLeadingRadius: 13,
+                                                           bottomTrailingRadius: 4, topTrailingRadius: 13, style: .continuous)
+                                        .fill(Color.claude.opacity(0.16))
+                                )
                                 .frame(maxWidth: .infinity, alignment: .trailing)
+                                .padding(.leading, 40)
                                 .id(message.id)
                         } else {
                             MarkdownView(text: message.text)
@@ -146,28 +185,32 @@ struct ResultView: View {
                     if model.isLoading, model.messages.last?.isUser ?? true {
                         HStack(spacing: 9) {
                             ThinkingDots()
-                            Text("Looking…").font(.system(size: 12.5)).foregroundStyle(.secondary)
+                            Text("Looking…").font(.system(size: 13)).foregroundStyle(.secondary)
                         }
-                        .frame(height: 20)
+                        .frame(height: 22)
                         .transition(.opacity)
                     }
                     if let error = model.errorText {
-                        Label {
-                            Text(error).font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
-                        } icon: {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                            Text(error).font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
                         }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.orange.opacity(0.10)))
                     }
                 }
                 .animation(.easeOut(duration: 0.22), value: model.messages.count)
                 .textSelection(.enabled)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 14)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(GeometryReader { proxy in
                     Color.clear.preference(key: BodyHeightKey.self, value: proxy.size.height)
                 })
             }
+            .scrollIndicators(.never)
             .frame(height: min(max(bodyHeight, 44), model.maxBodyHeight))
             .onPreferenceChange(BodyHeightKey.self) { bodyHeight = $0 }
             .onChange(of: model.messages.count) {
@@ -187,15 +230,30 @@ struct ResultView: View {
                 .focused($followUpFocused)
                 .onSubmit(send)
             Button(action: send) {
-                Image(systemName: "arrow.up.circle.fill").font(.system(size: 19))
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 22, height: 22)
+                    .background(Circle().fill(canSend ? Color.claude : Color.primary.opacity(0.18)))
             }
             .buttonStyle(.plain)
-            .foregroundStyle(canSend ? Color.accentColor : Color.secondary.opacity(0.5))
             .disabled(!canSend)
+            .animation(.easeOut(duration: 0.15), value: canSend)
             .help("Send")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .padding(.leading, 13)
+        .padding(.trailing, 7)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.primary.opacity(followUpFocused ? 0.07 : 0.05))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
+        )
+        .padding(.horizontal, 10)
+        .padding(.bottom, 10)
     }
 
     private var canSend: Bool {
@@ -209,10 +267,25 @@ struct ResultView: View {
     }
 }
 
-private let chromaticColors: [Color] = [
-    Color(red: 0.27, green: 0.60, blue: 1.0), Color(red: 0.62, green: 0.44, blue: 1.0),
-    Color(red: 1.0, green: 0.42, blue: 0.72), Color(red: 1.0, green: 0.68, blue: 0.36),
-]
+/// Round icon button that lights up under the pointer.
+private struct HeaderButtonStyle: ButtonStyle {
+    var tint: Color?
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(tint ?? Color.primary.opacity(isEnabled ? 0.62 : 0.25))
+            .frame(width: 26, height: 26)
+            .background(Circle().fill(Color.primary.opacity(configuration.isPressed ? 0.16 : hovering ? 0.11 : 0.06)))
+            .contentShape(Circle())
+            .scaleEffect(configuration.isPressed ? 0.92 : 1)
+            .animation(.easeOut(duration: 0.12), value: hovering)
+            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
+            .onHover { hovering = $0 }
+    }
+}
 
 /// Three dots that light up in turn, in the same colours as the lasso.
 private struct ThinkingDots: View {
@@ -251,6 +324,8 @@ private struct LoadingBar: View {
     }
 }
 
+// MARK: - Panel
+
 /// Borderless panel that can take keyboard focus without activating the app, so the
 /// app the user was working in stays frontmost.
 final class ResultPanel: NSPanel {
@@ -269,18 +344,23 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
     private let anchor: CGRect
     private let screen: NSScreen
     private let side: Side
-    private var lastSetFrame: CGRect = .zero
+    private var settingFrame = false
     private var movedByUser = false
     private var closed = false
 
     private enum Side { case right, left, below, above }
 
-    private static let width: CGFloat = 400
+    private static let width: CGFloat = 420
     private static let gap: CGFloat = 14
-    private static let chromeHeight: CGFloat = 92   // header + follow-up field + dividers
+    private static let chromeHeight: CGFloat = 112   // header + follow-up field
     private static let maxHeight: CGFloat = 600
 
-    var frame: CGRect { panel.frame }
+    /// Transparent border around the glass so its soft shadow has room to fall
+    /// instead of being cut off at the window's edge.
+    private let margin: CGFloat
+
+    /// The visible panel, without the transparent border.
+    var frame: CGRect { panel.frame.insetBy(dx: margin, dy: margin) }
     var contentView: NSView? { panel.contentView }
 
     init(selection: Selection) {
@@ -301,6 +381,7 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
 
         panel = ResultPanel(contentRect: CGRect(x: 0, y: 0, width: Self.width, height: 150),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        if #available(macOS 26.0, *) { margin = 44 } else { margin = 0 }
         super.init()
 
         let room: CGFloat
@@ -326,17 +407,41 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.onCancel = { [weak self] in self?.close() }
 
+        let host = NSHostingView(rootView: ResultView(model: model))
+        // The panel is sized by `layout(height:)` alone. Left to its defaults the hosting
+        // view also resizes the window to fit its content, growing it downward and
+        // straight off the bottom of the screen.
+        host.sizingOptions = []
+        let background = Self.makeBackground(for: host)
+        let container = NSView(frame: panel.contentLayoutRect)
+        container.wantsLayer = true
+        background.frame = container.bounds.insetBy(dx: margin, dy: margin)
+        background.autoresizingMask = [.width, .height]
+        container.addSubview(background)
+        panel.contentView = container
+        // Glass casts its own shadow; the window's would be a plain rectangle.
+        if margin > 0 { panel.hasShadow = false }
+    }
+
+    /// Liquid Glass where the system has it, the popover material everywhere else.
+    private static func makeBackground(for content: NSView) -> NSView {
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.cornerRadius = ResultView.cornerRadius
+            // A wash of the window colour keeps text readable over busy or dark content.
+            glass.tintColor = NSColor.windowBackgroundColor.withAlphaComponent(0.62)
+            glass.contentView = content
+            return glass
+        }
         let effect = NSVisualEffectView()
         effect.material = .popover
         effect.blendingMode = .behindWindow
         effect.state = .active
-        effect.maskImage = Self.roundedMask(radius: ResultView.cornerRadius)
-
-        let host = NSHostingView(rootView: ResultView(model: model))
-        host.frame = effect.bounds
-        host.autoresizingMask = [.width, .height]
-        effect.addSubview(host)
-        panel.contentView = effect
+        effect.maskImage = roundedMask(radius: ResultView.cornerRadius)
+        content.frame = effect.bounds
+        content.autoresizingMask = [.width, .height]
+        effect.addSubview(content)
+        return effect
     }
 
     func show() {
@@ -372,6 +477,11 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
         pop.damping = 22
         pop.duration = pop.settlingDuration
         layer.add(pop, forKey: "pop")
+
+        // The window shadow is traced from whatever is on screen at that instant, so it
+        // has to be redrawn once the panel has stopped moving.
+        let panel = panel
+        DispatchQueue.main.asyncAfter(deadline: .now() + pop.duration + 0.05) { panel.invalidateShadow() }
     }
 
     func close() {
@@ -388,11 +498,13 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
     }
 
     func contains(_ point: CGPoint) -> Bool {
-        panel.isVisible && panel.frame.insetBy(dx: -4, dy: -4).contains(point)
+        panel.isVisible && frame.insetBy(dx: -4, dy: -4).contains(point)
     }
 
+    /// Only a real drag counts as the user placing the panel: the mouse button is
+    /// down and the move did not come from `layout(height:)`.
     func windowDidMove(_ notification: Notification) {
-        if panel.frame.origin != lastSetFrame.origin { movedByUser = true }
+        if !settingFrame, NSEvent.pressedMouseButtons & 1 != 0 { movedByUser = true }
     }
 
     private static func usableFrame(of screen: NSScreen) -> CGRect {
@@ -400,16 +512,17 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
     }
 
     /// Re-fits the panel whenever the SwiftUI content changes height, keeping it
-    /// anchored to the selection and inside the visible screen.
+    /// anchored to the selection and always inside the visible screen.
     private func layout(height requested: CGFloat) {
         guard !closed, requested > 0 else { return }
-        let visible = Self.usableFrame(of: screen)
+        // If the user dragged the panel to another display, keep it on that one.
+        let visible = Self.usableFrame(of: movedByUser ? (panel.screen ?? screen) : screen)
         let height = min(requested.rounded(.up), visible.height)
         var frame = CGRect(x: 0, y: 0, width: Self.width, height: height)
 
         if movedByUser {
             // Respect where the user dragged it; grow downward from the same top edge.
-            frame.origin = CGPoint(x: panel.frame.minX, y: panel.frame.maxY - height)
+            frame.origin = CGPoint(x: self.frame.minX, y: self.frame.maxY - height)
         } else {
             switch side {
             case .right:
@@ -421,13 +534,16 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
             case .above:
                 frame.origin = CGPoint(x: anchor.midX - Self.width / 2, y: anchor.maxY + Self.gap)
             }
-            frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - Self.width)
-            frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - height)
         }
+        // Whatever the case, never let it leave the screen: slide it back in instead.
+        frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - Self.width)
+        frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - height)
 
-        guard frame != panel.frame else { return }
-        lastSetFrame = frame
-        panel.setFrame(frame, display: true)
+        let windowFrame = frame.insetBy(dx: -margin, dy: -margin)
+        guard windowFrame != panel.frame else { return }
+        settingFrame = true
+        panel.setFrame(windowFrame, display: true)
+        settingFrame = false
         panel.invalidateShadow()
     }
 

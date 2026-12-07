@@ -171,7 +171,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self, let query, self.query === query else { return }
                 let url = try ScreenCapture.writePNG(image)
                 query.imageURL = url
-                query.panel.model.thumbnail = NSImage(cgImage: image, size: selection.rect.size)
                 query.session.start(imageURL: url)
             } catch {
                 guard let self, let query, self.query === query else { return }
@@ -202,7 +201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Scripted demo
 
-    /// `--demo [--image file.png] [--snapshot out-prefix] [--ask question] [--backdrop]` draws a lasso
+    /// `--demo [--image file.png] [--snapshot out-prefix] [--ask question] [--backdrop] [--bottom]` draws a lasso
     /// by itself and runs the full pipeline, without the event tap or a live screen
     /// capture. Useful for trying the look and the Claude round-trip before any
     /// permission has been granted.
@@ -212,6 +211,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var followUp: String?
         /// Puts a plain half-dark, half-light card behind the overlay and draws slowly.
         var backdrop = false
+        /// Draws the lasso against the bottom edge of the screen.
+        var atBottom = false
 
         init?(arguments: [String]) {
             guard arguments.contains("--demo") else { return nil }
@@ -223,13 +224,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             snapshotPrefix = value(after: "--snapshot")
             followUp = value(after: "--ask")
             backdrop = arguments.contains("--backdrop")
+            atBottom = arguments.contains("--bottom")
         }
     }
 
     private func runDemo(_ options: DemoOptions) {
         guard let screen = NSScreen.main else { return }
         let visible = screen.visibleFrame
-        let center = CGPoint(x: visible.midX - 160, y: visible.midY + 40)
+        let center = CGPoint(x: visible.midX - 160, y: options.atBottom ? visible.minY + 70 : visible.midY + 40)
         let steps = options.backdrop ? 260 : 110
         var step = 0
 
@@ -241,7 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let light = NSView(frame: NSRect(x: center.x - screen.frame.minX, y: 0, width: screen.frame.width, height: screen.frame.height))
             light.wantsLayer = true
             light.layer?.backgroundColor = NSColor(white: 0.97, alpha: 1).cgColor
-            card.contentView?.addSubview(light)
+            if !CommandLine.arguments.contains("--dark") { card.contentView?.addSubview(light) }
             card.orderFrontRegardless()
             demoBackdrop = card
         }
@@ -292,7 +294,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let query else { return }
         let model = query.panel.model
         let lines = model.messages.map { ($0.isUser ? "USER: " : "CLAUDE: ") + $0.text }
-            + ["loading=\(model.isLoading) error=\(model.errorText ?? "none") frame=\(query.panel.frame)"]
+            + ["loading=\(model.isLoading) error=\(model.errorText ?? "none") frame=\(query.panel.frame) "
+                + "visible=\(NSScreen.main?.visibleFrame ?? .zero)"]
         try? lines.joined(separator: "\n\n").write(toFile: path, atomically: true, encoding: .utf8)
     }
 
