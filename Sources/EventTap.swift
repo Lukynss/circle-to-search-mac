@@ -67,11 +67,22 @@ final class EventTap {
     private(set) var phase: Phase = .idle
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
-    private var triggerKeycode = TriggerKey.currentKeycode()
+    private var triggerKeycode = EventTap.resolveKeycode()
+    /// A released tap that is waiting to see whether a second tap follows.
+    private var pendingTap: DispatchWorkItem?
     private var triggerHeld = false
     private var triggerDownEvent: CGEvent?
     private var armLocation: CGPoint = .zero
     private var layoutObserver: NSObjectProtocol?
+    private var settingsObserver: NSObjectProtocol?
+
+    private static let doubleTapInterval: TimeInterval = 0.26
+
+    /// The key chosen in Settings, or by default whichever key types §.
+    private static func resolveKeycode() -> CGKeyCode {
+        let custom = AppSettings.shared.triggerKeycode
+        return custom >= 0 ? CGKeyCode(custom) : TriggerKey.currentKeycode()
+    }
 
     /// Marks events we re-post ourselves so the tap lets them through.
     private static let passthroughTag: Int64 = 0x4332_5321
@@ -87,6 +98,8 @@ final class EventTap {
     var onDrag: ((CGPoint) -> Void)?
     var onFinish: (() -> Void)?
     var onCancel: (() -> Void)?
+    /// The trigger key was tapped twice in quick succession.
+    var onDoubleTap: ((CGPoint) -> Void)?
     /// A normal click while nothing is going on (used to dismiss the popover).
     var onIdleMouseDown: ((CGPoint) -> Void)?
     /// Escape pressed while idle. Return true to swallow it.
@@ -132,7 +145,12 @@ final class EventTap {
             layoutObserver = DistributedNotificationCenter.default().addObserver(
                 forName: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
                 object: nil, queue: .main
-            ) { [weak self] _ in self?.triggerKeycode = TriggerKey.currentKeycode() }
+            ) { [weak self] _ in self?.triggerKeycode = Self.resolveKeycode() }
+        }
+        if settingsObserver == nil {
+            settingsObserver = NotificationCenter.default.addObserver(forName: .settingsChanged, object: nil, queue: .main) {
+                [weak self] _ in self?.triggerKeycode = Self.resolveKeycode()
+            }
         }
         return true
     }
@@ -144,6 +162,7 @@ final class EventTap {
         port = nil
         phase = .idle
         triggerHeld = false
+        flushPendingTap()
     }
 
     /// Returns true when the event should be swallowed.
@@ -183,12 +202,32 @@ final class EventTap {
             if triggerHeld { return true }   // auto-repeat while we own the press
             let modified = !event.flags.intersection([.maskShift, .maskCommand, .maskControl, .maskAlternate]).isEmpty
             let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-            guard phase == .idle, !modified, !isRepeat, !buttonIsDown else { return false }
+            guard phase == .idle, !modified, !isRepeat, !buttonIsDown else {
+                flushPendingTap()
+                return false
+            }
+            if pendingTap != nil {
+                // Second tap in quick succession: capture the window under the pointer.
+                pendingTap?.cancel()
+                pendingTap = nil
+                triggerDownEvent = nil
+                triggerHeld = true
+                phase = .suppressed
+                onDoubleTap?(Geo.cocoa(fromQuartz: event.location))
+                return true
+            }
             triggerHeld = true
             triggerDownEvent = event.copy()
             phase = .armed
             armLocation = event.location
             onArm?(Geo.cocoa(fromQuartz: event.location))
+            return true
+        }
+
+        if pendingTap != nil {
+            // Typing went on after a single tap: emit the held-back character first, then this key.
+            flushPendingTap()
+            repost(event.copy())
             return true
         }
 
@@ -220,20 +259,38 @@ final class EventTap {
         triggerHeld = false
         switch phase {
         case .armed:
-            // A plain tap: give the keystroke back.
+            // A plain tap: give the keystroke back, unless a second tap turns it into a double-tap.
             phase = .idle
             onCancel?()
-            typeTrigger()
+            if AppSettings.shared.doubleTapCapturesWindow {
+                let work = DispatchWorkItem { [weak self] in
+                    self?.pendingTap = nil
+                    self?.typeTrigger()
+                }
+                pendingTap = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.doubleTapInterval, execute: work)
+            } else {
+                typeTrigger()
+            }
         case .drawing:
             phase = buttonIsDown ? .draining : .idle
+            triggerDownEvent = nil
             onFinish?()
         case .suppressed:
             phase = .idle
+            triggerDownEvent = nil
         case .draining, .idle:
-            break
+            triggerDownEvent = nil
         }
-        triggerDownEvent = nil
         return true
+    }
+
+    /// Types a tap that was being held back for a possible double-tap.
+    private func flushPendingTap() {
+        guard let work = pendingTap else { return }
+        work.cancel()
+        pendingTap = nil
+        typeTrigger()
     }
 
     /// Types the § that was swallowed when the key went down.
@@ -284,6 +341,7 @@ final class EventTap {
         case .drawing, .draining:
             return true
         case .idle:
+            flushPendingTap()
             onIdleMouseDown?(Geo.cocoa(fromQuartz: event.location))
             return false
         case .suppressed:

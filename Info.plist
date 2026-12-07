@@ -8,6 +8,8 @@
     <string>Circle to Search</string>
     <key>CFBundleIdentifier</key>
     <string>local.circletosearch.app</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleExecutable</key>
     <string>CircleToSearch</string>
     <key>CFBundlePackageType</key>

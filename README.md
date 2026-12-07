@@ -10,11 +10,29 @@ CLI, so it uses the account you are already signed in to.
 2. Let go of **§**. The lasso snaps into a frame and that region is captured.
 3. A small popover appears beside the frame and streams Claude's answer.
 
-From the popover you can copy the answer, ask a follow-up about the same
-screenshot, or close it with **Esc** or a click outside.
+Double-tap **§** instead to capture the whole window under the pointer.
 
 A quick tap of § still types §, and Shift, ⌘, ⌃ or ⌥ with § are left alone.
 **Esc** cancels a lasso in progress.
+
+### In the popover
+
+- **Quick actions**: Translate, Explain, Summarize and Search web ask Claude with
+  one click. **Copy text** reads the text in the capture on your Mac, without
+  Claude, and puts it on the clipboard.
+- **Follow-up**: type a question about the same screenshot.
+- **Pin** keeps the popover open when you click elsewhere. Otherwise **Esc** or a
+  click outside closes it.
+- **Copy** copies the last answer.
+
+Answers are short by default, and Claude searches the web only when you ask it to.
+
+### In the menu bar
+
+- **Recent** reopens one of the last 12 answers, and you can keep asking about it.
+- **Settings…** sets the answer language, model and effort (Claude Haiku 5.5 at
+  medium effort by default), the trigger key, double-tap, haptic feedback and
+  launch at login.
 
 ## Requirements
 
@@ -39,26 +57,36 @@ Other commands:
 
 On first launch the app asks for two permissions in System Settings → Privacy & Security:
 
-- **Accessibility**, to detect the § key and follow the pointer while it is held
+- **Accessibility**, to detect the trigger key and follow the pointer while it is held
 - **Screen & System Audio Recording**, to capture the region you circled
 
 macOS ties these grants to the code signature. If you have an Apple Development
 certificate, `build.sh` signs with it and the grants survive rebuilds. Otherwise
 the app is signed ad hoc and macOS asks again after every rebuild.
 
-## Configuration
+## Updates
 
-The model and effort level are constants at the top of
-[`Sources/ClaudeSession.swift`](Sources/ClaudeSession.swift) (Claude Sonnet 5.5, medium effort
-by default). The trigger key is looked up by the character it types, in
-[`Sources/EventTap.swift`](Sources/EventTap.swift).
+The app compares the commit it was built from with this repository on GitHub, at
+launch and every few hours. If the build is behind, the gesture is switched off
+and an **Update required** window offers **Update Now**, which runs
+`git pull --ff-only` in the folder the app was built from, rebuilds and relaunches.
+If that folder is gone, the window shows the commands to run instead.
+
+Builds made from modified or unpushed source are treated as development builds
+and are never blocked. If GitHub cannot be reached, the app keeps working.
 
 ## Privacy
 
 Only the region you circle is captured, at the moment you release the key. It is
-written to a temporary PNG, sent to Claude through the `claude` CLI, and deleted
-when the popover closes. Claude runs with all tools disabled, so it can only look
-at the image and reply. The conversations are not saved to your Claude Code history.
+written to a temporary PNG, sent to Claude through the `claude` CLI, and the file
+is deleted when the popover closes. The only tool Claude is given is web search,
+so it can look at the image, search when you ask, and reply; it cannot read or
+change anything on your Mac. The conversations are not saved to your Claude Code
+history.
+
+Recent answers and their screenshots are kept in memory so they can be reopened,
+and are gone when the app quits. Copy text runs on your Mac. The update check
+sends GitHub the commit hash of your build and nothing else.
 
 ## Source layout
 
@@ -70,7 +98,13 @@ at the image and reply. The conversations are not saved to your Claude Code hist
 | `ClaudeSession.swift` | Runs the `claude` CLI and parses its streamed output |
 | `ResultPanel.swift`, `Markdown.swift` | The answer popover and its Markdown renderer |
 | `Permissions.swift` | First-launch permission guide |
+| `Settings.swift` | Preferences and the settings window |
+| `Updater.swift` | Version check against GitHub and the update window |
+| `Extras.swift` | On-device text recognition, recent answers, window lookup |
 | `AppDelegate.swift` | Menu bar item and wiring |
+
+The app icon is drawn by [`tools/make-icon.swift`](tools/make-icon.swift) into
+`Resources/AppIcon.icns`; run `swift tools/make-icon.swift` to regenerate it.
 
 ## License
 

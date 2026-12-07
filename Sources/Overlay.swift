@@ -118,6 +118,28 @@ final class OverlayController {
         return Selection(rect: stroke.box.offsetBy(dx: window.frame.minX, dy: window.frame.minY), screen: screen)
     }
 
+    /// Frames `rect` (global Cocoa coordinates) without a lasso, as if the frame burst
+    /// out of `point`. Used when a whole window is captured with a double-tap.
+    func select(rect: CGRect, from point: CGPoint) -> Selection? {
+        syncWindows()
+        guard let window = window(at: point), let screen = window.screen ?? Geo.screen(containing: point) else { return nil }
+        let box = rect.offsetBy(dx: -window.frame.minX, dy: -window.frame.minY)
+            .intersection(window.trail.bounds).insetBy(dx: 3, dy: 3).integral
+        guard box.width > 20, box.height > 20 else { return nil }
+
+        hideGeneration += 1
+        drawing = nil
+        selected = window
+        window.orderFrontRegardless()
+        let origin = local(point, in: window)
+        let seed = (0...24).map { step -> CGPoint in
+            let angle = CGFloat(step) / 24 * 2 * .pi
+            return CGPoint(x: origin.x + 14 * cos(angle), y: origin.y + 14 * sin(angle))
+        }
+        window.trail.showSelection(box, morphingFrom: seed)
+        return Selection(rect: box.offsetBy(dx: window.frame.minX, dy: window.frame.minY), screen: screen)
+    }
+
     /// Trigger key released without a lasso, or Esc.
     func cancel() {
         drawing?.trail.cancelStroke()

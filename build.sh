@@ -13,8 +13,28 @@ APP="build/Circle to Search.app"
 BIN="$APP/Contents/MacOS/CircleToSearch"
 BUNDLE_ID="local.circletosearch.app"
 
-mkdir -p "$APP/Contents/MacOS"
-cp Info.plist "$APP/Contents/Info.plist"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+PLIST="$APP/Contents/Info.plist"
+cp Info.plist "$PLIST"
+[ -f Resources/AppIcon.icns ] && cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+
+# Stamp the build with the commit and repository it came from, so the app can tell
+# when it has fallen behind GitHub and offer to update itself (Sources/Updater.swift).
+# This only goes into the built app, never back into the repository.
+COMMIT=""
+DIRTY=false
+REPO=""
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    COMMIT="$(git rev-parse HEAD 2>/dev/null || true)"
+    if [ -n "$(git status --porcelain 2>/dev/null)" ]; then DIRTY=true; fi
+    REPO="$(git remote get-url origin 2>/dev/null \
+        | sed -E 's#^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)##; s#\.git$##' || true)"
+    if ! [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then REPO=""; fi
+fi
+plutil -insert CTSCommit -string "$COMMIT" "$PLIST"
+plutil -insert CTSDirty -bool "$DIRTY" "$PLIST"
+plutil -insert CTSRepository -string "$REPO" "$PLIST"
+plutil -insert CTSSourceDirectory -string "$PWD" "$PLIST"
 
 echo "Compiling…"
 swiftc -O -swift-version 5 \
@@ -36,7 +56,9 @@ fi
 echo "Built $APP"
 
 quit_running() {
-    pkill -x CircleToSearch 2>/dev/null && sleep 0.4 || true
+    # -a: when the app runs this script itself (its updater does), the app is an
+    # ancestor of pkill, and pkill skips its own ancestors unless told otherwise.
+    pkill -a -x CircleToSearch 2>/dev/null && sleep 0.4 || true
 }
 
 case "${1:-}" in

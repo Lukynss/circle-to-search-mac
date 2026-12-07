@@ -12,8 +12,16 @@ final class ResultModel: ObservableObject {
     @Published var isLoading = true
     @Published var errorText: String?
     @Published var maxBodyHeight: CGFloat = 420
+    /// What Claude is doing right now, when it is not writing ("Searching the web…").
+    @Published var statusText: String?
+    /// Pinned popovers stay open when the user clicks elsewhere.
+    @Published var isPinned = false
+    /// Short-lived label for the "Copy text" chip ("Copied", "No text found").
+    @Published var copyTextFeedback: String?
 
+    /// Receives the prompt to send to Claude.
     var onSend: ((String) -> Void)?
+    var onCopyText: (() -> Void)?
     var onClose: (() -> Void)?
     var onHeight: ((CGFloat) -> Void)?
 
@@ -27,11 +35,29 @@ final class ResultModel: ObservableObject {
         }
     }
 
-    func ask(_ question: String) {
-        messages.append(Message(isUser: true, text: question))
+    /// `label` is what appears in the conversation; `prompt` is what Claude receives.
+    func ask(_ label: String, prompt: String? = nil) {
+        messages.append(Message(isUser: true, text: label))
         errorText = nil
         isLoading = true
-        onSend?(question)
+        onSend?(prompt ?? label)
+    }
+
+    static let readingText = "Reading…"
+
+    static func copyTextIcon(for feedback: String?) -> String {
+        switch feedback {
+        case nil: return "text.viewfinder"
+        case readingText: return "hourglass"
+        default: return "checkmark"
+        }
+    }
+
+    func flashCopyTextFeedback(_ text: String) {
+        copyTextFeedback = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+            if self?.copyTextFeedback == text { self?.copyTextFeedback = nil }
+        }
     }
 }
 
@@ -108,8 +134,12 @@ struct ResultView: View {
                     .opacity(model.isLoading ? 1 : 0)
                     .animation(.easeOut(duration: 0.3), value: model.isLoading)
                 conversation
+                if !model.isLoading, !model.messages.isEmpty {
+                    quickActions.transition(.opacity)
+                }
                 followUp
             }
+            .animation(.easeOut(duration: 0.18), value: model.isLoading)
             .fixedSize(horizontal: false, vertical: true)
             .background(GeometryReader { proxy in
                 Color.clear.preference(key: HeightKey.self, value: proxy.size.height)
@@ -132,9 +162,16 @@ struct ResultView: View {
             ClaudeMark()
             VStack(alignment: .leading, spacing: 1) {
                 Text("Claude").font(.system(size: 13.5, weight: .semibold))
-                Text(ClaudeSession.modelLabel).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
+                Text(AppSettings.shared.modelLabel).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
             }
             Spacer()
+            Button { model.isPinned.toggle() } label: {
+                Image(systemName: model.isPinned ? "pin.fill" : "pin")
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(HeaderButtonStyle(tint: model.isPinned ? .claude : nil))
+            .help(model.isPinned ? "Unpin: close when clicking elsewhere" : "Pin: keep open when clicking elsewhere")
+
             Button {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(model.lastAnswer, forType: .string)
@@ -182,10 +219,10 @@ struct ResultView: View {
                                 .transition(.opacity.combined(with: .offset(y: 6)))
                         }
                     }
-                    if model.isLoading, model.messages.last?.isUser ?? true {
+                    if model.isLoading, model.statusText != nil || (model.messages.last?.isUser ?? true) {
                         HStack(spacing: 9) {
                             ThinkingDots()
-                            Text("Looking…").font(.system(size: 13)).foregroundStyle(.secondary)
+                            Text(model.statusText ?? "Looking…").font(.system(size: 13)).foregroundStyle(.secondary)
                         }
                         .frame(height: 22)
                         .transition(.opacity)
@@ -220,6 +257,49 @@ struct ResultView: View {
                 }
             }
         }
+    }
+
+    /// One-click follow-ups, so the common questions never have to be typed.
+    private var quickActions: some View {
+        let language = AppSettings.shared.replyLanguageName
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                chip("Translate", "character.bubble") {
+                    model.ask("Translate", prompt: "Translate the text in the image into \(language). Give only the translation.")
+                }
+                chip("Explain", "lightbulb") {
+                    model.ask("Explain", prompt: "Explain what this is and what it means, in a few short sentences.")
+                }
+                chip("Summarize", "text.alignleft") {
+                    model.ask("Summarize", prompt: "Summarize the content of the image in a few short bullet points.")
+                }
+                chip(model.copyTextFeedback ?? "Copy text", ResultModel.copyTextIcon(for: model.copyTextFeedback)) {
+                    model.onCopyText?()
+                }
+                chip("Search web", "globe") {
+                    model.ask("Search web", prompt: "Search the web for what is shown in the image and tell me the most "
+                        + "useful current facts about it, briefly, with the sources as links.")
+                }
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, 30)
+        }
+        // The row scrolls sideways; fading the trailing edge shows there is more.
+        .mask(HStack(spacing: 0) {
+            Rectangle()
+            LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 34)
+        })
+        .padding(.bottom, 9)
+    }
+
+    private func chip(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol).font(.system(size: 10.5, weight: .semibold))
+                Text(title).font(.system(size: 11.5, weight: .medium))
+            }
+        }
+        .buttonStyle(ChipButtonStyle())
     }
 
     private var followUp: some View {
@@ -264,6 +344,23 @@ struct ResultView: View {
         guard canSend else { return }
         model.ask(draft.trimmingCharacters(in: .whitespacesAndNewlines))
         draft = ""
+    }
+}
+
+private struct ChipButtonStyle: ButtonStyle {
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(Color.primary.opacity(0.78))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+            .background(Capsule().fill(Color.primary.opacity(configuration.isPressed ? 0.16 : hovering ? 0.11 : 0.06)))
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+            .contentShape(Capsule())
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .animation(.easeOut(duration: 0.12), value: hovering)
+            .onHover { hovering = $0 }
     }
 }
 
@@ -352,7 +449,7 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
 
     private static let width: CGFloat = 420
     private static let gap: CGFloat = 14
-    private static let chromeHeight: CGFloat = 112   // header + follow-up field
+    private static let chromeHeight: CGFloat = 148   // header + quick actions + follow-up field
     private static let maxHeight: CGFloat = 600
 
     /// Transparent border around the glass so its soft shadow has room to fall
@@ -361,6 +458,7 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
 
     /// The visible panel, without the transparent border.
     var frame: CGRect { panel.frame.insetBy(dx: margin, dy: margin) }
+    var isKey: Bool { panel.isKeyWindow }
     var contentView: NSView? { panel.contentView }
 
     init(selection: Selection) {

@@ -91,7 +91,7 @@ struct PermissionsView: View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Circle to Search").font(.system(size: 20, weight: .semibold))
-                Text("Hold §, move the pointer around anything on screen, let go, and Claude answers right next to it.")
+                Text("Hold \(AppSettings.shared.triggerLabel), move the pointer around anything on screen, let go, and Claude answers right next to it.")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -100,7 +100,7 @@ struct PermissionsView: View {
             VStack(spacing: 0) {
                 row(granted: model.accessibility,
                     title: "Accessibility",
-                    detail: "Detects the § key and follows the pointer while you hold it.",
+                    detail: "Detects the \(AppSettings.shared.triggerLabel) key and follows the pointer while you hold it.",
                     action: model.accessibility ? nil : ("Grant…", Permissions.requestAccessibility))
                 Divider().padding(.leading, 44)
                 row(granted: model.screenRecording,

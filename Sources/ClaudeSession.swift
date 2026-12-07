@@ -3,24 +3,27 @@ import Foundation
 /// One conversation with the local `claude` CLI about one screenshot.
 ///
 /// The CLI runs headless (`-p`) with JSON streaming in both directions. The image
-/// goes in as a base64 content block on stdin, so no tools are needed and the first
-/// token arrives in about a second. The process stays alive while the popover is
-/// open, which makes follow-up questions instant and keeps the image in context.
+/// goes in as a base64 content block on stdin, so the first token arrives in about
+/// a second. The process stays alive while the popover is open, which makes
+/// follow-up questions instant and keeps the image in context.
+///
+/// The only tool Claude gets is web search, and it is told to use it only on request.
 final class ClaudeSession {
-    static let model = "claude-sonnet-5-5"
-    static let effort = "medium"
-    static let modelLabel = "Sonnet 5.5 · medium"
-
     var onDelta: ((String) -> Void)?
+    /// A short note about what Claude is doing between pieces of text ("Searching the web…"), or nil.
+    var onStatus: ((String?) -> Void)?
     var onTurnEnd: (() -> Void)?
     var onError: ((String) -> Void)?
 
+    private(set) var isStarted = false
     private var process: Process?
     private var stdin: FileHandle?
     private var buffer = Data()
     private var stderrTail = ""
     private var turnOpen = false
     private var turnHasText = false
+    private var messageHasText = false
+    private var stopReason: String?
     private var terminated = false
     private let writeQueue = DispatchQueue(label: "circle-to-search.claude-stdin")
 
@@ -66,13 +69,10 @@ final class ClaudeSession {
 
     // MARK: Prompts
 
-    private static var replyLanguage: String {
-        let code = Locale.preferredLanguages.first.flatMap { Locale(identifier: $0).language.languageCode?.identifier } ?? "en"
-        return Locale(identifier: "en").localizedString(forLanguageCode: code) ?? "English"
-    }
+    static let firstPrompt = "This is the region of my screen I just circled."
 
     private static var systemPrompt: String {
-        let language = replyLanguage
+        let language = AppSettings.shared.replyLanguageName
         return """
         You are Circle to Search, a visual assistant built into macOS. The user circled a region of \
         their screen and you receive a screenshot of exactly that region. Work out what they most \
@@ -88,44 +88,45 @@ final class ClaudeSession {
         - Be extremely brief. The default answer is a few words or one short sentence: just the \
         result, the name, the translation or the meaning. Never more than two sentences unless \
         the next rule applies.
-        - Go longer only when what is circled clearly demands it: a multi-step problem (state the \
-        result first, then the fewest steps that justify it), code that needs a fix, or a long \
-        passage to translate. Even then, cut everything that is not essential.
+        - Go longer only when what is circled clearly demands it, or the user asks for it: a \
+        multi-step problem (state the result first, then the fewest steps that justify it), code \
+        that needs a fix, or a long passage to translate. Even then, cut everything that is not essential.
         - Lead with the answer. No preamble, no restating the question, no closing remarks or \
         offers of more help. Do not describe the screenshot or mention that it is one.
         - Plain text for short answers. Use **bold** for the key result, bullets only for real \
         lists, fenced blocks only for code. No headings, no tables, no LaTeX: write math with \
         plain Unicode characters (x², √, ·, ≤, π).
+        - You can search the web, but do it only when the user explicitly asks you to search or \
+        look something up. Otherwise answer from the image alone. After a search, stay brief and \
+        give the sources as Markdown links.
         - If the region is unreadable or ambiguous, say so in one short sentence or ask one short question.
         - Reply in \(language), unless the user writes a follow-up in another language.
         """
     }
 
-    private static let firstPrompt = "This is the region of my screen I just circled."
-
     // MARK: Lifecycle
 
-    func start(imageURL: URL) {
+    /// Launches `claude` and sends the screenshot with `prompt` as the first message.
+    func start(image: Data, prompt: String = ClaudeSession.firstPrompt) {
+        isStarted = true
         guard let cli = Self.locateCLI() else {
             onError?("The `claude` command was not found. Install Claude Code, then try again.")
             return
         }
-        guard let image = try? Data(contentsOf: imageURL) else {
-            onError?("Could not read the screenshot at \(imageURL.path).")
-            return
-        }
 
+        let settings = AppSettings.shared
         let process = Process()
         process.executableURL = URL(fileURLWithPath: cli)
         process.arguments = [
             "-p",
-            "--model", Self.model,
-            "--effort", Self.effort,
+            "--model", settings.model,
+            "--effort", settings.effort,
             "--input-format", "stream-json",
             "--output-format", "stream-json",
             "--verbose",
             "--include-partial-messages",
-            "--tools", "",                  // pure vision + text; nothing on this Mac can be touched
+            "--tools", "WebSearch",         // nothing that can read or change this Mac
+            "--allowedTools", "WebSearch",
             "--safe-mode",                  // skip plugins, hooks, MCP servers and CLAUDE.md for a fast start
             "--strict-mcp-config",
             "--disable-slash-commands",
@@ -182,7 +183,7 @@ final class ClaudeSession {
 
         send(content: [
             ["type": "image", "source": ["type": "base64", "media_type": "image/png", "data": image.base64EncodedString()]],
-            ["type": "text", "text": Self.firstPrompt],
+            ["type": "text", "text": prompt],
         ])
     }
 
@@ -197,6 +198,7 @@ final class ClaudeSession {
     func terminate() {
         terminated = true
         onDelta = nil
+        onStatus = nil
         onTurnEnd = nil
         onError = nil
         try? stdin?.close()
@@ -232,14 +234,28 @@ final class ClaudeSession {
         case "stream_event":
             guard let inner = event["event"] as? [String: Any] else { return }
             switch inner["type"] as? String {
+            case "message_start":
+                messageHasText = false
+                stopReason = nil
+            case "content_block_start":
+                // A tool call means the answer is not finished: say what is happening meanwhile.
+                guard let block = inner["content_block"] as? [String: Any], block["type"] as? String == "tool_use" else { return }
+                onStatus?(block["name"] as? String == "WebSearch" ? "Searching the web…" : "Working…")
             case "content_block_delta":
                 guard let delta = inner["delta"] as? [String: Any], delta["type"] as? String == "text_delta",
                       let text = delta["text"] as? String, !text.isEmpty else { return }
+                // Text written before and after a search arrives as separate messages; keep them apart.
+                if turnHasText, !messageHasText { onDelta?("\n\n") }
+                if !messageHasText { onStatus?(nil) }
+                messageHasText = true
                 turnHasText = true
                 onDelta?(text)
+            case "message_delta":
+                stopReason = (inner["delta"] as? [String: Any])?["stop_reason"] as? String
             case "message_stop":
-                // The final `result` event trails by a second or two; the answer is already complete here.
-                if turnOpen, turnHasText { endTurn() }
+                // The final `result` event trails by a second or two; once Claude stops for any
+                // reason other than a tool call, the answer is already complete.
+                if turnOpen, turnHasText, stopReason != "tool_use" { endTurn() }
             default:
                 break
             }
@@ -247,6 +263,7 @@ final class ClaudeSession {
             let text = event["result"] as? String
             if event["is_error"] as? Bool == true {
                 turnOpen = false
+                onStatus?(nil)
                 onError?(text?.isEmpty == false ? text! : "Claude returned an error (\(event["subtype"] as? String ?? "unknown")).")
             } else if turnOpen {
                 if !turnHasText, let text, !text.isEmpty { onDelta?(text) }
@@ -259,12 +276,14 @@ final class ClaudeSession {
 
     private func endTurn() {
         turnOpen = false
+        onStatus?(nil)
         onTurnEnd?()
     }
 
     private func processExited(status: Int32) {
         guard !terminated, turnOpen else { return }
         turnOpen = false
+        onStatus?(nil)
         let detail = stderrTail.trimmingCharacters(in: .whitespacesAndNewlines)
         onError?(detail.isEmpty ? "claude exited unexpectedly (code \(status))." : detail)
     }
