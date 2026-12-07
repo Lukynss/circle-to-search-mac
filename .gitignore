@@ -1,0 +1,11 @@
+# Build output (the signed app bundle carries the signer's certificate name)
+build/
+
+# macOS
+.DS_Store
+
+# Xcode / SwiftPM, in case the project is opened in an IDE
+.build/
+.swiftpm/
+xcuserdata/
+DerivedData/

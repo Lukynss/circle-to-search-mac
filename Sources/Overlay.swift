@@ -1,0 +1,159 @@
+import AppKit
+import QuartzCore
+
+struct Selection {
+    /// Padded bounding box of the lasso, in global Cocoa coordinates.
+    let rect: CGRect
+    let screen: NSScreen
+}
+
+/// Transparent, click-through window covering one display. Input is blocked by the
+/// event tap, not by this window, so it never steals focus from the app underneath.
+final class OverlayWindow: NSPanel {
+    let trail: TrailView
+
+    init(screen: NSScreen) {
+        trail = TrailView(frame: NSRect(origin: .zero, size: screen.frame.size))
+        super.init(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        ignoresMouseEvents = true
+        level = .screenSaver
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        isReleasedWhenClosed = false
+        hidesOnDeactivate = false
+        animationBehavior = .none
+        contentView = trail
+        setFrame(screen.frame, display: false)
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+final class OverlayController {
+    private var windows: [CGDirectDisplayID: OverlayWindow] = [:]
+    private var drawing: OverlayWindow?
+    private var selected: OverlayWindow?
+    private var hideGeneration = 0
+
+    static let padding: CGFloat = 16
+
+    private func displayID(_ screen: NSScreen) -> CGDirectDisplayID {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) ?? 0
+    }
+
+    private func syncWindows() {
+        var live = Set<CGDirectDisplayID>()
+        for screen in NSScreen.screens {
+            let id = displayID(screen)
+            live.insert(id)
+            if let window = windows[id] {
+                if window.frame != screen.frame { window.setFrame(screen.frame, display: false) }
+            } else {
+                windows[id] = OverlayWindow(screen: screen)
+            }
+        }
+        for (id, window) in windows where !live.contains(id) {
+            window.orderOut(nil)
+            windows[id] = nil
+        }
+    }
+
+    private func window(at point: CGPoint) -> OverlayWindow? {
+        guard let screen = Geo.screen(containing: point) else { return nil }
+        return windows[displayID(screen)]
+    }
+
+    private func local(_ point: CGPoint, in window: OverlayWindow) -> CGPoint {
+        CGPoint(x: point.x - window.frame.minX, y: point.y - window.frame.minY)
+    }
+
+    /// The trigger key went down: bring the overlay up on every display.
+    func arm(at point: CGPoint) {
+        syncWindows()
+        hideGeneration += 1
+        let target = window(at: point)
+        for window in windows.values {
+            window.orderFrontRegardless()
+            window.trail.setArmed(true, dotAt: window === target ? local(point, in: window) : nil)
+        }
+    }
+
+    func pointerMoved(to point: CGPoint) {
+        let target = window(at: point)
+        for window in windows.values {
+            window.trail.moveDot(to: window === target ? local(point, in: window) : nil)
+        }
+    }
+
+    func begin(at point: CGPoint) {
+        guard let window = window(at: point) else { return }
+        drawing = window
+        window.trail.beginStroke(at: local(point, in: window))
+    }
+
+    func addPoint(_ point: CGPoint) {
+        guard let window = drawing else { return }
+        window.trail.addPoint(local(point, in: window))
+    }
+
+    /// Ends the stroke and snaps a frame around its bounding box.
+    func finish() -> Selection? {
+        guard let window = drawing, let screen = window.screen ?? Geo.screen(containing: window.frame.origin) else {
+            cancel()
+            return nil
+        }
+        drawing = nil
+        let stroke = window.trail.endStroke(padding: Self.padding)
+        disarm()
+        guard let stroke else {
+            hideIdleWindows()
+            return nil
+        }
+        selected = window
+        window.trail.showSelection(stroke.box, morphingFrom: stroke.lasso)
+        hideIdleWindows()
+        return Selection(rect: stroke.box.offsetBy(dx: window.frame.minX, dy: window.frame.minY), screen: screen)
+    }
+
+    /// Trigger key released without a lasso, or Esc.
+    func cancel() {
+        drawing?.trail.cancelStroke()
+        drawing = nil
+        disarm()
+        hideIdleWindows()
+    }
+
+    func setProcessing(_ processing: Bool) {
+        selected?.trail.setProcessing(processing)
+    }
+
+    func dismissSelection() {
+        selected?.trail.clearSelection(animated: true)
+        selected = nil
+        hideIdleWindows()
+    }
+
+    private func disarm() {
+        for window in windows.values { window.trail.setArmed(false, dotAt: nil) }
+    }
+
+    private func hideIdleWindows() {
+        hideGeneration += 1
+        let generation = hideGeneration
+        // Give the fade-outs time to finish before taking windows off screen.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+            guard let self, self.hideGeneration == generation else { return }
+            for window in self.windows.values where window !== self.selected && window !== self.drawing {
+                window.orderOut(nil)
+            }
+        }
+    }
+
+    // Debug access for the scripted demo.
+    var debugSelectedView: NSView? { selected?.trail }
+    var debugDrawingView: NSView? { drawing?.trail }
+}
+
