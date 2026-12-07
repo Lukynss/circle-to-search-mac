@@ -71,3 +71,7 @@ at the image and reply. The conversations are not saved to your Claude Code hist
 | `ResultPanel.swift`, `Markdown.swift` | The answer popover and its Markdown renderer |
 | `Permissions.swift` | First-launch permission guide |
 | `AppDelegate.swift` | Menu bar item and wiring |
+
+## License
+
+[MIT](LICENSE)
