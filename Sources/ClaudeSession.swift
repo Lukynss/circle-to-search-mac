@@ -69,10 +69,23 @@ final class ClaudeSession {
 
     // MARK: Prompts
 
-    static let firstPrompt = "This is the region of my screen I just circled."
+    /// The language is repeated in the request itself: a smaller model otherwise tends
+    /// to answer in the language of the message it was just sent.
+    static var firstPrompt: String {
+        "This is the region of my screen I just circled. Answer in \(AppSettings.shared.replyLanguageName)."
+    }
 
     private static var systemPrompt: String {
         let language = AppSettings.shared.replyLanguageName
+        // A language picked in Settings is a firm choice; the system language is only a default.
+        let languageRule = AppSettings.shared.language == "system"
+            ? "Reply in \(language), unless the user writes a follow-up in another language."
+            : """
+            Always reply in \(language), whatever language the screenshot, the user's messages or \
+            any search results are in. Switch only when the user explicitly asks for another language, \
+            for example a translation into it. Keep code, commands, proper names and text quoted from \
+            the screen as they are.
+            """
         return """
         You are Circle to Search, a visual assistant built into macOS. The user circled a region of \
         their screen and you receive a screenshot of exactly that region. Work out what they most \
@@ -100,7 +113,7 @@ final class ClaudeSession {
         look something up. Otherwise answer from the image alone. After a search, stay brief and \
         give the sources as Markdown links.
         - If the region is unreadable or ambiguous, say so in one short sentence or ask one short question.
-        - Reply in \(language), unless the user writes a follow-up in another language.
+        - \(languageRule)
         """
     }
 

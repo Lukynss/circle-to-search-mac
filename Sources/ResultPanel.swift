@@ -40,7 +40,8 @@ final class ResultModel: ObservableObject {
         messages.append(Message(isUser: true, text: label))
         errorText = nil
         isLoading = true
-        onSend?(prompt ?? label)
+        // The built-in prompts are written in English; say which language the answer should be in.
+        onSend?(prompt.map { "\($0) Answer in \(AppSettings.shared.replyLanguageName)." } ?? label)
     }
 
     static let readingText = "Reading…"
