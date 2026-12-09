@@ -45,64 +45,59 @@ enum TriggerKey {
     }
 }
 
-/// Global listener for the hold-§ gesture.
-///
-/// One session-level event tap drives the whole interaction. While § is held the
-/// pointer itself is the pen: just move it around something, no click needed, and
-/// let go of the key to send the lasso to Claude.
-///
-/// § is an ordinary typing key, so the tap is careful to keep it usable:
-/// - a quick tap (no pointer movement) still types §,
-/// - typing straight on ("§a") emits both characters in order,
-/// - with Shift, ⌘, ⌃ or ⌥ held the key is left completely alone.
+/// Global listener for the hold-trigger gesture (single key or modifier+key combo),
+/// Shift-rectangle mode, manual region/OCR capture, and popover dismissal.
 final class EventTap {
     enum Phase {
         case idle
-        case armed        // § held, pointer has not moved yet
-        case drawing      // drawing a lasso
-        case draining     // gesture ended with the mouse button down; swallow until it comes up
-        case suppressed   // § is still held but this press is over (cancelled, or already typed)
+        case armed          // trigger held (or manual capture armed), pointer has not moved yet
+        case drawing        // drawing a lasso or rectangle
+        case draining       // gesture ended with the mouse button down; swallow until it comes up
+        case suppressed     // trigger is still held but this press is over
     }
 
     private(set) var phase: Phase = .idle
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
     private var triggerKeycode = EventTap.resolveKeycode()
-    /// A released tap that is waiting to see whether a second tap follows.
+    private var triggerModifiers = EventTap.resolveModifiers()
+    private var isPausedForRecording = false
+    private var manualCaptureMode = false
+    private var manualRectangleMode = false
     private var pendingTap: DispatchWorkItem?
     private var triggerHeld = false
     private var triggerDownEvent: CGEvent?
     private var armLocation: CGPoint = .zero
     private var layoutObserver: NSObjectProtocol?
     private var settingsObserver: NSObjectProtocol?
+    private var recordingObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
+    private var sessionResignObserver: NSObjectProtocol?
 
     private static let doubleTapInterval: TimeInterval = 0.26
+    private static let relevantModifiers: CGEventFlags = [.maskShift, .maskCommand, .maskControl, .maskAlternate]
+    private static let passthroughTag: Int64 = 0x4332_5321
+    private static let escapeKeycode: Int64 = 53
+    private static let hoverStartDistance: CGFloat = 10
 
-    /// The key chosen in Settings, or by default whichever key types §.
     private static func resolveKeycode() -> CGKeyCode {
         let custom = AppSettings.shared.triggerKeycode
         return custom >= 0 ? CGKeyCode(custom) : TriggerKey.currentKeycode()
     }
 
-    /// Marks events we re-post ourselves so the tap lets them through.
-    private static let passthroughTag: Int64 = 0x4332_5321
-    private static let escapeKeycode: Int64 = 53
-
-    /// How far the pointer has to travel with § held before ink appears.
-    private static let hoverStartDistance: CGFloat = 10
+    private static func resolveModifiers() -> CGEventFlags {
+        CGEventFlags(rawValue: AppSettings.shared.triggerModifiers).intersection(relevantModifiers)
+    }
 
     // All points are global Cocoa coordinates.
     var onArm: ((CGPoint) -> Void)?
     var onPointerMove: ((CGPoint) -> Void)?
-    var onBegin: ((CGPoint) -> Void)?
-    var onDrag: ((CGPoint) -> Void)?
+    var onBegin: ((CGPoint, Bool) -> Void)?   // (point, isRectangle)
+    var onDrag: ((CGPoint, Bool) -> Void)?    // (point, isRectangle)
     var onFinish: (() -> Void)?
     var onCancel: (() -> Void)?
-    /// The trigger key was tapped twice in quick succession.
     var onDoubleTap: ((CGPoint) -> Void)?
-    /// A normal click while nothing is going on (used to dismiss the popover).
     var onIdleMouseDown: ((CGPoint) -> Void)?
-    /// Escape pressed while idle. Return true to swallow it.
     var onEscape: (() -> Bool)?
 
     var isRunning: Bool {
@@ -110,7 +105,6 @@ final class EventTap {
         return CGEvent.tapIsEnabled(tap: port)
     }
 
-    /// Requires Accessibility permission; returns false until it is granted.
     @discardableResult
     func start() -> Bool {
         if isRunning { return true }
@@ -140,7 +134,6 @@ final class EventTap {
         self.port = port
         self.source = source
 
-        // § sits on a different key in other layouts; follow the user when they switch.
         if layoutObserver == nil {
             layoutObserver = DistributedNotificationCenter.default().addObserver(
                 forName: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
@@ -148,11 +141,39 @@ final class EventTap {
             ) { [weak self] _ in self?.triggerKeycode = Self.resolveKeycode() }
         }
         if settingsObserver == nil {
-            settingsObserver = NotificationCenter.default.addObserver(forName: .settingsChanged, object: nil, queue: .main) {
-                [weak self] _ in self?.triggerKeycode = Self.resolveKeycode()
+            settingsObserver = NotificationCenter.default.addObserver(forName: .settingsChanged, object: nil, queue: .main) { [weak self] _ in
+                self?.triggerKeycode = Self.resolveKeycode()
+                self?.triggerModifiers = Self.resolveModifiers()
+            }
+        }
+        if recordingObserver == nil {
+            recordingObserver = NotificationCenter.default.addObserver(forName: .keyRecordingStateChanged, object: nil, queue: .main) { [weak self] note in
+                guard let self else { return }
+                self.isPausedForRecording = (note.object as? Bool) ?? false
+                if self.isPausedForRecording { self.resetGestureState() }
+            }
+        }
+        if sleepObserver == nil {
+            sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.resetGestureState()
+            }
+        }
+        if sessionResignObserver == nil {
+            sessionResignObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.resetGestureState()
             }
         }
         return true
+    }
+
+    private func resetGestureState() {
+        let wasActive = (phase == .armed || phase == .drawing)
+        phase = .idle
+        triggerHeld = false
+        triggerDownEvent = nil
+        manualCaptureMode = false
+        flushPendingTap()
+        if wasActive { onCancel?() }
     }
 
     func stop() {
@@ -162,20 +183,35 @@ final class EventTap {
         port = nil
         phase = .idle
         triggerHeld = false
+        manualCaptureMode = false
         flushPendingTap()
+    }
+
+    /// Starts an interactive click-and-drag capture from the menu bar (no trigger key needed).
+    func startManualCapture(rectangle: Bool) {
+        guard isRunning else { return }
+        flushPendingTap()
+        manualCaptureMode = true
+        manualRectangleMode = rectangle
+        triggerHeld = false
+        phase = .armed
+        let cocoaLoc = NSEvent.mouseLocation
+        armLocation = CGPoint(x: cocoaLoc.x, y: Geo.primaryHeight - cocoaLoc.y)
+        onArm?(cocoaLoc)
     }
 
     /// Returns true when the event should be swallowed.
     private func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            // The system switched us off (slow callback or secure input). Recover cleanly.
             if phase == .armed || phase == .drawing { onCancel?() }
             phase = .idle
             triggerHeld = false
+            manualCaptureMode = false
             if let port { CGEvent.tapEnable(tap: port, enable: true) }
             return false
         }
 
+        if isPausedForRecording { return false }
         if event.getIntegerValueField(.eventSourceUserData) == Self.passthroughTag { return false }
 
         switch type {
@@ -193,21 +229,42 @@ final class EventTap {
         CGEventSource.buttonState(.combinedSessionState, button: .left)
     }
 
+    private func wantsRectangle(_ event: CGEvent) -> Bool {
+        if manualCaptureMode { return manualRectangleMode }
+        // Holding Shift during a draw switches to crisp rectangle mode (unless Shift is part of trigger).
+        if triggerModifiers.contains(.maskShift) { return false }
+        return event.flags.contains(.maskShift)
+    }
+
     // MARK: Keyboard
 
     private func handleKeyDown(_ event: CGEvent) -> Bool {
         let keycode = event.getIntegerValueField(.keyboardEventKeycode)
 
+        if manualCaptureMode {
+            if keycode == Self.escapeKeycode {
+                manualCaptureMode = false
+                phase = buttonIsDown ? .draining : .idle
+                onCancel?()
+            }
+            return true
+        }
+
         if keycode == Int64(triggerKeycode) {
-            if triggerHeld { return true }   // auto-repeat while we own the press
-            let modified = !event.flags.intersection([.maskShift, .maskCommand, .maskControl, .maskAlternate]).isEmpty
             let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-            guard phase == .idle, !modified, !isRepeat, !buttonIsDown else {
+            if triggerHeld {
+                if isRepeat { return true }
+                // A fresh non-repeat keyDown while triggerHeld is true means macOS dropped the
+                // previous keyUp (e.g. Secure Input / Touch ID / lock screen). Self-heal cleanly.
+                resetGestureState()
+            }
+            let mods = event.flags.intersection(Self.relevantModifiers)
+            let modifiersMatch = (mods == triggerModifiers)
+            guard phase == .idle, modifiersMatch, !isRepeat, !buttonIsDown else {
                 flushPendingTap()
                 return false
             }
             if pendingTap != nil {
-                // Second tap in quick succession: capture the window under the pointer.
                 pendingTap?.cancel()
                 pendingTap = nil
                 triggerDownEvent = nil
@@ -225,7 +282,6 @@ final class EventTap {
         }
 
         if pendingTap != nil {
-            // Typing went on after a single tap: emit the held-back character first, then this key.
             flushPendingTap()
             repost(event.copy())
             return true
@@ -236,16 +292,18 @@ final class EventTap {
             phase = .suppressed
             onCancel?()
             if keycode == Self.escapeKeycode { return true }
-            // The user is simply typing: emit the § we were holding back, then this key, in order.
-            typeTrigger()
-            repost(event.copy())
-            return true
+            if triggerModifiers.isEmpty {
+                typeTrigger()
+                repost(event.copy())
+                return true
+            }
+            return false
         case .drawing:
             if keycode == Self.escapeKeycode {
                 phase = buttonIsDown ? .draining : .suppressed
                 onCancel?()
             }
-            return true   // other keys are ignored while the pen is down
+            return true
         case .draining:
             return true
         case .idle, .suppressed:
@@ -259,17 +317,16 @@ final class EventTap {
         triggerHeld = false
         switch phase {
         case .armed:
-            // A plain tap: give the keystroke back, unless a second tap turns it into a double-tap.
             phase = .idle
             onCancel?()
             if AppSettings.shared.doubleTapCapturesWindow {
                 let work = DispatchWorkItem { [weak self] in
                     self?.pendingTap = nil
-                    self?.typeTrigger()
+                    if self?.triggerModifiers.isEmpty == true { self?.typeTrigger() }
                 }
                 pendingTap = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + Self.doubleTapInterval, execute: work)
-            } else {
+            } else if triggerModifiers.isEmpty {
                 typeTrigger()
             }
         case .drawing:
@@ -285,15 +342,13 @@ final class EventTap {
         return true
     }
 
-    /// Types a tap that was being held back for a possible double-tap.
     private func flushPendingTap() {
         guard let work = pendingTap else { return }
         work.cancel()
         pendingTap = nil
-        typeTrigger()
+        if triggerModifiers.isEmpty { typeTrigger() }
     }
 
-    /// Types the § that was swallowed when the key went down.
     private func typeTrigger() {
         let down = triggerDownEvent ?? CGEvent(keyboardEventSource: nil, virtualKey: triggerKeycode, keyDown: true)
         triggerDownEvent = nil
@@ -314,16 +369,16 @@ final class EventTap {
         case .armed:
             let p = event.location
             onPointerMove?(Geo.cocoa(fromQuartz: p))
-            if hypot(p.x - armLocation.x, p.y - armLocation.y) > Self.hoverStartDistance {
+            if !manualCaptureMode && hypot(p.x - armLocation.x, p.y - armLocation.y) > Self.hoverStartDistance {
+                let rectMode = wantsRectangle(event)
                 phase = .drawing
                 triggerDownEvent = nil
-                onBegin?(Geo.cocoa(fromQuartz: armLocation))
-                onDrag?(Geo.cocoa(fromQuartz: p))
+                onBegin?(Geo.cocoa(fromQuartz: armLocation), rectMode)
+                onDrag?(Geo.cocoa(fromQuartz: p), rectMode)
             }
-            return false
+            return manualCaptureMode
         case .drawing:
-            onDrag?(Geo.cocoa(fromQuartz: event.location))
-            // Keep hover highlights and tooltips from changing what is about to be captured.
+            onDrag?(Geo.cocoa(fromQuartz: event.location), wantsRectangle(event))
             return true
         default:
             return false
@@ -333,10 +388,9 @@ final class EventTap {
     private func handleMouseDown(_ event: CGEvent) -> Bool {
         switch phase {
         case .armed:
-            // Pressing the trackpad works as well; it just starts the line right away.
             phase = .drawing
             triggerDownEvent = nil
-            onBegin?(Geo.cocoa(fromQuartz: event.location))
+            onBegin?(Geo.cocoa(fromQuartz: event.location), wantsRectangle(event))
             return true
         case .drawing, .draining:
             return true
@@ -352,7 +406,7 @@ final class EventTap {
     private func handleMouseDragged(_ event: CGEvent) -> Bool {
         switch phase {
         case .drawing:
-            onDrag?(Geo.cocoa(fromQuartz: event.location))
+            onDrag?(Geo.cocoa(fromQuartz: event.location), wantsRectangle(event))
             return true
         case .draining:
             return true
@@ -364,7 +418,12 @@ final class EventTap {
     private func handleMouseUp(_ event: CGEvent) -> Bool {
         switch phase {
         case .drawing:
-            return true   // only letting go of § ends the lasso
+            if manualCaptureMode {
+                manualCaptureMode = false
+                phase = .idle
+                onFinish?()
+            }
+            return true
         case .draining:
             phase = triggerHeld ? .suppressed : .idle
             return true

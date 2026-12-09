@@ -14,7 +14,7 @@ enum CaptureError: LocalizedError {
 }
 
 enum ScreenCapture {
-    /// Longest edge sent to Claude, in pixels. Larger crops are scaled down.
+    /// Longest edge sent to AI, in pixels. Larger crops are scaled down.
     private static let maxEdge: CGFloat = 2200
 
     static var tempDirectory: URL {
@@ -50,12 +50,17 @@ enum ScreenCapture {
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
 
-    /// Writes the capture to a temporary PNG and returns its location.
-    static func writePNG(_ image: CGImage) throws -> URL {
+    /// Encodes `image` directly to PNG `Data` in memory (no disk I/O needed for base64 providers).
+    static func encodePNG(_ image: CGImage) throws -> Data {
         let scaled = downscaled(image)
         guard let data = NSBitmapImageRep(cgImage: scaled).representation(using: .png, properties: [:]) else {
             throw CaptureError.encodingFailed
         }
+        return data
+    }
+
+    /// Writes PNG `data` to a temporary file on demand (for CLI tools that require `-i <file>`).
+    static func writeTempPNG(data: Data) throws -> URL {
         try FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
         let url = tempDirectory.appendingPathComponent("capture-\(UUID().uuidString).png")
         try data.write(to: url, options: .atomic)

@@ -1,12 +1,17 @@
 import AppKit
 import QuartzCore
+import SwiftUI
 
 /// Everything drawn on the overlay.
 ///
+/// Uses a layer-hosting NSView (`layer = root; wantsLayer = true`) so AppKit never
+/// clobbers or skips compositing our Core Animation sublayers across spaces/fullscreen.
+///
 /// While the trigger key is held: a soft chromatic glow around the screen edge and a pen
-/// tip that follows the pointer. While drawing: a white core line with flowing
-/// colour around it, a bright tapered comet head and a few sparkles. On release:
-/// the lasso morphs into a rounded frame, which shimmers while Claude is working.
+/// tip that follows the pointer. While drawing: either a freehand chromatic lasso with a
+/// tapered comet head + sparkles, or a crisp live rectangle marquee (when holding Shift /
+/// rectangle capture). On release: morphs into a high-contrast rounded frame visible on
+/// both dark and light backgrounds, with shimmer while AI is working.
 final class TrailView: NSView {
     private struct Sample {
         var point: CGPoint
@@ -14,8 +19,12 @@ final class TrailView: NSView {
     }
 
     private var samples: [Sample] = []
+    private var rectangleMode = false
+    private var rectOrigin: CGPoint = .zero
+    private var rectCurrent: CGPoint = .zero
     private var link: CADisplayLink?
     private var strokeGeneration = 0
+    private var backingScale: CGFloat = NSScreen.main?.backingScaleFactor ?? 2.0
 
     private let dim = CALayer()
     private let spotlight = CAShapeLayer()
@@ -31,21 +40,22 @@ final class TrailView: NSView {
     private let chromaGradient = CAGradientLayer()
     private let chromaMask = CAShapeLayer()
     private let core = CAShapeLayer()
+    private let rectFill = CAShapeLayer()
     private let head = CAShapeLayer()
     private let sparkles = CAEmitterLayer()
     private let dot = CALayer()
 
     private var selectionGroup: CALayer?
     private var ring: CAShapeLayer?
+    private var ringShadow: CAShapeLayer?
     private var shimmer: CALayer?
     private var sweeps: [CALayer] = []
     private(set) var hasSelection = false
 
-    private static let baseWidth: CGFloat = 2.4
+    private static let baseWidth: CGFloat = 2.6
     private static let headWidth: CGFloat = 9
     private static let tailDuration: CFTimeInterval = 0.42
     private static let edgeDepth: CGFloat = 72
-    private static let morphPoints = 120
 
     private static let blue = NSColor(srgbRed: 0.27, green: 0.60, blue: 1.0, alpha: 1)
     private static let violet = NSColor(srgbRed: 0.62, green: 0.44, blue: 1.0, alpha: 1)
@@ -53,10 +63,19 @@ final class TrailView: NSView {
     private static let amber = NSColor(srgbRed: 1.0, green: 0.68, blue: 0.36, alpha: 1)
     private static var palette: [CGColor] { [blue, violet, pink, amber, blue].map(\.cgColor) }
 
+    private var reduceMotion: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
     override init(frame: NSRect) {
         super.init(frame: frame)
-        wantsLayer = true
-        guard let root = layer else { return }
+        // Proper layer-hosting view: assign root layer BEFORE setting wantsLayer = true.
+        let root = CALayer()
+        root.frame = NSRect(origin: .zero, size: frame.size)
+        root.masksToBounds = false
+        self.layer = root
+        self.wantsLayer = true
+        self.layerContentsRedrawPolicy = .never
 
         dim.backgroundColor = NSColor.black.cgColor
         dim.opacity = 0
@@ -70,19 +89,21 @@ final class TrailView: NSView {
         configureWheel(edgeGradient, period: 7)
         edgeGlow.addSublayer(edgeGradient)
         for strip in edgeStrips {
-            // Several stops approximate an ease-out falloff, so the glow has no visible inner edge.
             strip.colors = [1.0, 0.62, 0.32, 0.13, 0.035, 0.0].map { NSColor.black.withAlphaComponent($0).cgColor }
             strip.locations = [0, 0.14, 0.34, 0.58, 0.82, 1]
             edgeMask.addSublayer(strip)
         }
         edgeGlow.mask = edgeMask
 
-        configureStroke(glowCool, color: Self.blue.withAlphaComponent(0.5), width: 5,
+        rectFill.fillColor = Self.blue.withAlphaComponent(0.10).cgColor
+        rectFill.strokeColor = nil
+
+        configureStroke(glowCool, color: Self.blue.withAlphaComponent(0.55), width: 5.5,
                         glow: Self.blue, radius: 10, offset: CGSize(width: -2, height: 2))
-        configureStroke(glowWarm, color: Self.pink.withAlphaComponent(0.4), width: 5,
+        configureStroke(glowWarm, color: Self.pink.withAlphaComponent(0.45), width: 5.5,
                         glow: Self.pink, radius: 14, offset: CGSize(width: 2, height: -2))
-        configureStroke(core, color: NSColor.white.withAlphaComponent(0.96), width: Self.baseWidth,
-                        glow: NSColor.black.withAlphaComponent(0.3), radius: 2, offset: .zero)
+        configureStroke(core, color: NSColor.white.withAlphaComponent(0.98), width: Self.baseWidth,
+                        glow: NSColor.black.withAlphaComponent(0.45), radius: 2.5, offset: .zero)
 
         // Colour that flows along the line: a spinning wheel masked by the stroke itself.
         configureWheel(chromaGradient, period: 2.4)
@@ -105,23 +126,42 @@ final class TrailView: NSView {
         sparkles.birthRate = 0
         sparkles.emitterCells = [Self.blue, Self.violet, Self.pink, .white].map(Self.sparkCell)
 
-        dot.bounds = CGRect(x: 0, y: 0, width: 11, height: 11)
-        dot.cornerRadius = 5.5
+        dot.bounds = CGRect(x: 0, y: 0, width: 12, height: 12)
+        dot.cornerRadius = 6
         dot.backgroundColor = NSColor.white.cgColor
-        dot.borderColor = NSColor.black.withAlphaComponent(0.18).cgColor
-        dot.borderWidth = 0.5
+        dot.borderColor = NSColor.black.withAlphaComponent(0.28).cgColor
+        dot.borderWidth = 1
         dot.shadowColor = Self.blue.cgColor
         dot.shadowRadius = 9
         dot.shadowOpacity = 1
         dot.shadowOffset = .zero
         dot.opacity = 0
 
-        for sublayer in [glowCool, glowWarm, chroma, core, head] { strokeGroup.addSublayer(sublayer) }
+        for sublayer in [rectFill, glowCool, glowWarm, chroma, core, head] { strokeGroup.addSublayer(sublayer) }
         for sublayer in [dim, spotlight, edgeGlow, strokeGroup, sparkles, dot] { root.addSublayer(sublayer) }
+        updateScale(backingScale)
         layoutLayers()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        if let scale = window?.backingScaleFactor { updateScale(scale) }
+    }
+
+    func updateScale(_ scale: CGFloat) {
+        let s = max(scale, 1)
+        backingScale = s
+        guard let root = layer else { return }
+        withoutAnimation { applyScale(s, to: root) }
+    }
+
+    private func applyScale(_ scale: CGFloat, to layer: CALayer) {
+        layer.contentsScale = scale
+        if let mask = layer.mask { applyScale(scale, to: mask) }
+        for sub in layer.sublayers ?? [] { applyScale(scale, to: sub) }
+    }
 
     override func layout() {
         super.layout()
@@ -130,7 +170,8 @@ final class TrailView: NSView {
 
     private func layoutLayers() {
         withoutAnimation {
-            for sublayer in [dim, spotlight, edgeGlow, edgeMask, strokeGroup, glowCool, glowWarm, chroma, chromaMask, core, head, sparkles] {
+            layer?.frame = bounds
+            for sublayer in [dim, spotlight, edgeGlow, edgeMask, strokeGroup, rectFill, glowCool, glowWarm, chroma, chromaMask, core, head, sparkles] {
                 sublayer.frame = bounds
             }
             let side = hypot(bounds.width, bounds.height)
@@ -167,7 +208,7 @@ final class TrailView: NSView {
         layer.shadowOffset = offset
     }
 
-    /// A conic colour wheel that turns forever.
+    /// A conic colour wheel that turns forever (static when Reduce Motion is on).
     private func configureWheel(_ gradient: CAGradientLayer, period: CFTimeInterval, colors: [CGColor]? = nil,
                                 locations: [NSNumber]? = nil) {
         gradient.type = .conic
@@ -175,6 +216,8 @@ final class TrailView: NSView {
         gradient.endPoint = CGPoint(x: 0.5, y: 0)
         gradient.colors = colors ?? Self.palette
         gradient.locations = locations
+        gradient.removeAnimation(forKey: "spin")
+        guard !reduceMotion else { return }
         let spin = CABasicAnimation(keyPath: "transform.rotation.z")
         spin.fromValue = 0
         spin.toValue = -2 * Double.pi
@@ -222,8 +265,18 @@ final class TrailView: NSView {
         CATransaction.commit()
     }
 
+    private static let smoothOut = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+    private static let smoothInOut = CAMediaTimingFunction(controlPoints: 0.45, 0.0, 0.55, 1.0)
+
     private func fade(_ layer: CALayer, to opacity: Float, duration: CFTimeInterval, delay: CFTimeInterval = 0,
+                      timing: CAMediaTimingFunction = TrailView.smoothOut,
                       completion: (() -> Void)? = nil) {
+        if reduceMotion {
+            layer.removeAnimation(forKey: "opacity")
+            withoutAnimation { layer.opacity = opacity }
+            completion?()
+            return
+        }
         let from = layer.presentation()?.opacity ?? layer.opacity
         CATransaction.begin()
         CATransaction.setCompletionBlock(completion)
@@ -234,12 +287,12 @@ final class TrailView: NSView {
         animation.duration = duration
         animation.beginTime = CACurrentMediaTime() + delay
         animation.fillMode = .backwards
-        animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        animation.timingFunction = timing
         layer.add(animation, forKey: "opacity")
         CATransaction.commit()
     }
 
-    private func spring(_ keyPath: String, from: Any, to: Any, stiffness: CGFloat = 260, damping: CGFloat = 17) -> CASpringAnimation {
+    private func spring(_ keyPath: String, from: Any, to: Any, stiffness: CGFloat = 280, damping: CGFloat = 25) -> CASpringAnimation {
         let animation = CASpringAnimation(keyPath: keyPath)
         animation.fromValue = from
         animation.toValue = to
@@ -252,7 +305,9 @@ final class TrailView: NSView {
 
     /// A ring that expands from `point` and fades: used when the pen arms and lands.
     private func ripple(at point: CGPoint, radius: CGFloat, color: NSColor) {
+        guard !reduceMotion else { return }
         let ring = CAShapeLayer()
+        ring.contentsScale = backingScale
         ring.bounds = CGRect(x: 0, y: 0, width: radius * 2, height: radius * 2)
         ring.position = point
         ring.path = CGPath(ellipseIn: ring.bounds, transform: nil)
@@ -263,15 +318,15 @@ final class TrailView: NSView {
         layer?.insertSublayer(ring, below: dot)
 
         let scale = CABasicAnimation(keyPath: "transform.scale")
-        scale.fromValue = 0.25
+        scale.fromValue = 0.28
         scale.toValue = 1
         let opacity = CABasicAnimation(keyPath: "opacity")
-        opacity.fromValue = 0.85
+        opacity.fromValue = 0.8
         opacity.toValue = 0
         let group = CAAnimationGroup()
         group.animations = [scale, opacity]
-        group.duration = 0.55
-        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        group.duration = 0.50
+        group.timingFunction = Self.smoothOut
         CATransaction.begin()
         CATransaction.setCompletionBlock { ring.removeFromSuperlayer() }
         ring.add(group, forKey: "ripple")
@@ -282,21 +337,23 @@ final class TrailView: NSView {
 
     func setArmed(_ armed: Bool, dotAt point: CGPoint?) {
         if armed {
-            fade(dim, to: 0.08, duration: 0.3)
-            // A beat of delay keeps an ordinary § keystroke from flashing the whole screen.
-            fade(edgeGlow, to: 1, duration: 0.45, delay: 0.1)
+            fade(dim, to: 0.08, duration: 0.28)
+            // A short delay keeps an ordinary § keystroke from flashing the whole screen.
+            fade(edgeGlow, to: 1, duration: 0.42, delay: 0.07)
             if let point {
                 withoutAnimation { dot.position = point }
                 fade(dot, to: 1, duration: 0.12)
-                dot.add(spring("transform.scale", from: 0.2, to: 1, stiffness: 320, damping: 14), forKey: "pop")
+                if !reduceMotion {
+                    dot.add(spring("transform.scale", from: 0.35, to: 1, stiffness: 380, damping: 26), forKey: "pop")
+                }
                 ripple(at: point, radius: 26, color: Self.blue)
             } else {
-                fade(dot, to: 0, duration: 0.12)
+                fade(dot, to: 0, duration: 0.14)
             }
         } else {
-            fade(dim, to: 0, duration: 0.25)
-            fade(edgeGlow, to: 0, duration: 0.3)
-            fade(dot, to: 0, duration: 0.15)
+            fade(dim, to: 0, duration: 0.24)
+            fade(edgeGlow, to: 0, duration: 0.28)
+            fade(dot, to: 0, duration: 0.16)
             sparkles.birthRate = 0
         }
     }
@@ -314,8 +371,11 @@ final class TrailView: NSView {
 
     // MARK: Stroke
 
-    func beginStroke(at point: CGPoint) {
+    func beginStroke(at point: CGPoint, rectangle: Bool = false) {
         strokeGeneration += 1
+        rectangleMode = rectangle
+        rectOrigin = point
+        rectCurrent = point
         samples = [Sample(point: point, time: CACurrentMediaTime())]
         withoutAnimation {
             strokeGroup.removeAllAnimations()
@@ -327,48 +387,85 @@ final class TrailView: NSView {
             updatePaths()
         }
         ripple(at: point, radius: 18, color: .white)
-        dot.add(spring("transform.scale", from: 1.6, to: 1, stiffness: 300, damping: 13), forKey: "pop")
+        if !reduceMotion {
+            dot.add(spring("transform.scale", from: 1.38, to: 1, stiffness: 360, damping: 24), forKey: "pop")
+        }
 
         link?.invalidate()
-        let link = displayLink(target: self, selector: #selector(tick(_:)))
-        link.add(to: .main, forMode: .common)
-        self.link = link
+        if !reduceMotion && !rectangle {
+            let link = displayLink(target: self, selector: #selector(tick(_:)))
+            link.add(to: .main, forMode: .common)
+            self.link = link
+        }
     }
 
-    func addPoint(_ point: CGPoint) {
+    func addPoint(_ point: CGPoint, rectangle: Bool = false) {
         guard let last = samples.last else { return }
+        if rectangle { rectangleMode = true }
+        rectCurrent = point
         withoutAnimation {
             dot.position = point
             sparkles.emitterPosition = point
+        }
+        if rectangleMode {
+            withoutAnimation {
+                head.path = nil
+                sparkles.birthRate = 0
+                updatePaths()
+            }
+            return
         }
         // Skip sub-pixel jitter; it only adds kinks to the curve.
         guard hypot(point.x - last.point.x, point.y - last.point.y) >= 1.5 else { return }
         samples.append(Sample(point: point, time: CACurrentMediaTime()))
         withoutAnimation {
             updatePaths()
-            sparkles.birthRate = 1
+            sparkles.birthRate = reduceMotion ? 0 : 1
         }
-        rebuildHead()   // keep the comet head glued to the pointer between display refreshes
+        if !reduceMotion { rebuildHead() }
     }
 
     /// Returns the padded bounding box and the lasso's points (both in view
     /// coordinates), or nil when the stroke is too small to have been meant.
     func endStroke(padding: CGFloat) -> (box: CGRect, lasso: [CGPoint])? {
         stopLink()
-        defer { fadeOutStroke(duration: 0.22) }
+        defer { fadeOutStroke(duration: 0.08) }
+        if rectangleMode {
+            let raw = currentMarqueeRect()
+            guard raw.width >= 20, raw.height >= 20 else { return nil }
+            let box = raw.intersection(bounds).integral
+            let corners = [
+                CGPoint(x: box.minX, y: box.minY),
+                CGPoint(x: box.maxX, y: box.minY),
+                CGPoint(x: box.maxX, y: box.maxY),
+                CGPoint(x: box.minX, y: box.maxY),
+                CGPoint(x: box.minX, y: box.minY),
+            ]
+            return (box, corners)
+        }
         let points = samples.map(\.point)
         guard points.count >= 4 else { return nil }
         let xs = points.map(\.x), ys = points.map(\.y)
         let raw = CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
         let length = zip(points, points.dropFirst()).reduce(CGFloat(0)) { $0 + hypot($1.1.x - $1.0.x, $1.1.y - $1.0.y) }
-        guard max(raw.width, raw.height) >= 28, length >= 90 else { return nil }
+        guard max(raw.width, raw.height) >= 24, length >= 70 else { return nil }
         let box = raw.insetBy(dx: -padding, dy: -padding).intersection(bounds).integral
         return (box, points)
     }
 
     func cancelStroke() {
         stopLink()
-        fadeOutStroke(duration: 0.3)
+        rectangleMode = false
+        fadeOutStroke(duration: 0.25)
+    }
+
+    private func currentMarqueeRect() -> CGRect {
+        CGRect(
+            x: min(rectOrigin.x, rectCurrent.x),
+            y: min(rectOrigin.y, rectCurrent.y),
+            width: abs(rectCurrent.x - rectOrigin.x),
+            height: abs(rectCurrent.y - rectOrigin.y)
+        )
     }
 
     private func stopLink() {
@@ -383,12 +480,23 @@ final class TrailView: NSView {
         fade(strokeGroup, to: 0, duration: duration) { [weak self] in
             guard let self, self.strokeGeneration == generation else { return }
             self.samples.removeAll()
+            self.rectangleMode = false
             self.withoutAnimation { self.updatePaths() }
         }
     }
 
     private func updatePaths() {
-        let path = smoothedPath()
+        let path: CGPath?
+        if rectangleMode {
+            let rect = currentMarqueeRect()
+            let r = min(16, min(rect.width, rect.height) / 3.0)
+            let rounded = Self.continuousRoundedRect(in: rect, radius: r)
+            path = rounded
+            rectFill.path = rounded
+        } else {
+            path = smoothedPath()
+            rectFill.path = nil
+        }
         glowCool.path = path
         glowWarm.path = path
         chromaMask.path = path
@@ -399,6 +507,15 @@ final class TrailView: NSView {
         let side = max(hypot(box.width, box.height) + 60, 240)
         chromaGradient.bounds = CGRect(x: 0, y: 0, width: side, height: side)
         chromaGradient.position = CGPoint(x: box.midX, y: box.midY)
+    }
+
+    /// Apple's exact native continuous squircle (`RoundedRectangle(style: .continuous)`),
+    /// matching macOS 26 Liquid Glass windows pixel-for-pixel.
+    static func continuousRoundedRect(in rect: CGRect, radius rawRadius: CGFloat) -> CGPath {
+        let w = rect.width, h = rect.height
+        guard w > 0.5, h > 0.5 else { return CGPath(rect: rect, transform: nil) }
+        let r = min(max(rawRadius, 0), min(w, h) * 0.48)
+        return RoundedRectangle(cornerRadius: r, style: .continuous).path(in: rect).cgPath
     }
 
     /// Quadratic curves through the midpoints: cheap, and smooth at any sample rate.
@@ -422,7 +539,7 @@ final class TrailView: NSView {
     @objc private func tick(_ link: CADisplayLink) {
         rebuildHead()
         if let last = samples.last, CACurrentMediaTime() - last.time > 0.09, sparkles.birthRate != 0 {
-            sparkles.birthRate = 0   // pointer is resting: stop shedding sparks
+            sparkles.birthRate = 0
         }
     }
 
@@ -467,147 +584,360 @@ final class TrailView: NSView {
 
     // MARK: Selection frame
 
-    func showSelection(_ rect: CGRect, morphingFrom lasso: [CGPoint]) {
+    func showSelection(_ rect: CGRect, morphingFrom lasso: [CGPoint], processing: Bool = true) {
         clearSelection(animated: false)
         hasSelection = true
 
         let group = CALayer()
         group.frame = bounds
-        let radius = min(12, min(rect.width, rect.height) / 2)
+        let radius = min(22, min(rect.width, rect.height) / 3.0)
         let localRect = CGRect(origin: .zero, size: rect.size)
-        let outline = CGPath(roundedRect: localRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        let morph = Self.smoothMorphPaths(lasso: lasso, rect: rect, radius: radius)
+        let outline = morph.to
 
-        // Everything outside the selection steps back a little while Claude works.
+        // Everything outside the selection steps back a little so the selection stands out.
         let cutout = CGMutablePath()
         cutout.addRect(bounds)
-        cutout.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
-        withoutAnimation { spotlight.path = cutout }
+        cutout.addPath(Self.continuousRoundedRect(in: rect, radius: radius))
+        withoutAnimation {
+            spotlight.removeAnimation(forKey: "opacity")
+            spotlight.path = cutout
+        }
 
-        // A band of light that keeps passing over the selection.
-        let shimmer = makeShimmer(rect: rect, outline: outline)
+        // A band of light that passes over the selection while processing.
+        let shimmer = makeShimmer(rect: rect, outline: Self.continuousRoundedRect(in: localRect, radius: radius))
         self.shimmer = shimmer
 
-        // Coloured light chasing around the frame.
-        let halo = makeSweep(rect: rect, outline: outline, lineWidth: 10, opacity: 0.38)
-        let beam = makeSweep(rect: rect, outline: outline, lineWidth: 2.5, opacity: 1)
+        // Coloured light chasing around the smooth rounded frame (also morphs from the lasso!).
+        let halo = makeSweep(rect: rect, outline: outline, lineWidth: 11, opacity: 0.44)
+        let beam = makeSweep(rect: rect, outline: outline, lineWidth: 2.6, opacity: 1)
         sweeps = [halo, beam]
+
+        // Subtle dark outer halo so the white border stays readable on bright white pages too.
+        let ringShadow = CAShapeLayer()
+        ringShadow.frame = rect
+        ringShadow.path = outline
+        ringShadow.fillColor = nil
+        ringShadow.strokeColor = NSColor.black.withAlphaComponent(0.40).cgColor
+        ringShadow.lineWidth = 4.0
+        ringShadow.lineJoin = .round
+        ringShadow.lineCap = .round
+        self.ringShadow = ringShadow
 
         let ring = CAShapeLayer()
         ring.frame = rect
         ring.path = outline
         ring.fillColor = nil
-        ring.strokeColor = NSColor.white.withAlphaComponent(0.92).cgColor
-        ring.lineWidth = 1.5
+        ring.strokeColor = NSColor.white.withAlphaComponent(0.96).cgColor
+        ring.lineWidth = 2.0
         ring.lineJoin = .round
-        ring.shadowColor = Self.blue.cgColor
-        ring.shadowRadius = 9
-        ring.shadowOpacity = 0.95
+        ring.lineCap = .round
+        ring.shadowColor = Self.violet.cgColor
+        ring.shadowRadius = 11
+        ring.shadowOpacity = 0.85
         ring.shadowOffset = .zero
         self.ring = ring
 
-        for sublayer in [shimmer, halo, ring, beam] { group.addSublayer(sublayer) }
+        for sublayer in [shimmer, halo, ringShadow, ring, beam] { group.addSublayer(sublayer) }
+        applyScale(backingScale, to: group)
         layer?.insertSublayer(group, below: sparkles)
         selectionGroup = group
 
-        // The hand-drawn lasso relaxes into the frame, with a little overshoot.
-        let morph = Self.morphPaths(lasso: lasso, rect: rect, radius: radius)
-        let snap = spring("path", from: morph.from, to: morph.to, stiffness: 190, damping: 15)
-        ring.add(snap, forKey: "morph")
-        let thin = CABasicAnimation(keyPath: "lineWidth")
-        thin.fromValue = Self.baseWidth + 0.6
-        thin.toValue = 1.5
-        thin.duration = 0.35
-        ring.add(thin, forKey: "thin")
+        if !reduceMotion {
+            // Smooth 120 Hz GPU cubic-Bézier morph: the hand-drawn stroke fluidly transforms into
+            // the silky continuous rounded frame (ring, shadow, AND chromatic halo/beam all in sync!).
+            let snap = spring("path", from: morph.from, to: morph.to, stiffness: 250, damping: 25)
+            ring.add(snap, forKey: "morph")
+            ringShadow.add(snap, forKey: "morph")
 
-        // Two ripples leave the frame as it lands.
-        for (index, delay) in [0.16, 0.30].enumerated() {
-            let wave = CAShapeLayer()
-            wave.frame = rect
-            wave.path = outline
-            wave.fillColor = nil
-            wave.strokeColor = (index == 0 ? NSColor.white : Self.violet).withAlphaComponent(0.75).cgColor
-            wave.lineWidth = 1.5
-            wave.opacity = 0
-            group.insertSublayer(wave, below: ring)
+            for (sweepLayer, inset) in [(halo, CGFloat(11)), (beam, CGFloat(2.6))] {
+                if let maskLayer = sweepLayer.mask as? CAShapeLayer {
+                    var shift = CGAffineTransform(translationX: inset, y: inset)
+                    if let shiftedFrom = morph.from.copy(using: &shift),
+                       let shiftedTo = morph.to.copy(using: &shift) {
+                        let sweepSnap = spring("path", from: shiftedFrom, to: shiftedTo, stiffness: 250, damping: 25)
+                        maskLayer.add(sweepSnap, forKey: "morph")
+                    }
+                }
+            }
 
-            let scale = CABasicAnimation(keyPath: "transform.scale")
-            scale.fromValue = 1
-            scale.toValue = 1 + (34 + CGFloat(index) * 14) / max(rect.width, rect.height)
-            let opacity = CABasicAnimation(keyPath: "opacity")
-            opacity.fromValue = 0.75
-            opacity.toValue = 0
-            let both = CAAnimationGroup()
-            both.animations = [scale, opacity]
-            both.duration = 0.7
-            both.beginTime = CACurrentMediaTime() + delay
-            both.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            wave.add(both, forKey: "wave")
-        }
+            let thin = CABasicAnimation(keyPath: "lineWidth")
+            thin.fromValue = Self.baseWidth + 0.6
+            thin.toValue = 2.0
+            thin.duration = 0.34
+            thin.timingFunction = Self.smoothOut
+            ring.add(thin, forKey: "thin")
 
-        setProcessing(true)
-    }
+            // Two crisp continuous-corner ripples leave the frame as it settles.
+            for (index, delay) in [0.16, 0.28].enumerated() {
+                let wave = CAShapeLayer()
+                wave.contentsScale = backingScale
+                wave.frame = rect
+                wave.path = outline
+                wave.fillColor = nil
+                wave.strokeColor = (index == 0 ? Self.blue : Self.pink).withAlphaComponent(0.62).cgColor
+                wave.lineWidth = 1.5
+                wave.opacity = 0
+                group.insertSublayer(wave, below: ringShadow)
 
-    /// The lasso and the rounded frame as two polylines with the same number of
-    /// points, the same winding and aligned starting points, so Core Animation can
-    /// interpolate one into the other. Both are in the frame's own coordinates.
-    private static func morphPaths(lasso: [CGPoint], rect: CGRect, radius: CGFloat) -> (from: CGPath, to: CGPath) {
-        let count = morphPoints
-        let from = resample(lasso, count: count + 1)
-
-        // Dense counter-clockwise outline of the rounded rect.
-        var dense: [CGPoint] = []
-        let corners: [(CGPoint, CGFloat)] = [
-            (CGPoint(x: rect.maxX - radius, y: rect.minY + radius), -.pi / 2),
-            (CGPoint(x: rect.maxX - radius, y: rect.maxY - radius), 0),
-            (CGPoint(x: rect.minX + radius, y: rect.maxY - radius), .pi / 2),
-            (CGPoint(x: rect.minX + radius, y: rect.minY + radius), .pi),
-        ]
-        for (center, startAngle) in corners {
-            for step in 0...10 {
-                let angle = startAngle + CGFloat(step) / 10 * .pi / 2
-                dense.append(CGPoint(x: center.x + radius * cos(angle), y: center.y + radius * sin(angle)))
+                let scale = CABasicAnimation(keyPath: "transform.scale")
+                scale.fromValue = 1
+                scale.toValue = 1 + (28 + CGFloat(index) * 14) / max(rect.width, rect.height)
+                let opacity = CABasicAnimation(keyPath: "opacity")
+                opacity.fromValue = 0.65
+                opacity.toValue = 0
+                let both = CAAnimationGroup()
+                both.animations = [scale, opacity]
+                both.duration = 0.56
+                both.beginTime = CACurrentMediaTime() + delay
+                both.timingFunction = Self.smoothOut
+                wave.add(both, forKey: "wave")
             }
         }
-        dense.append(dense[0])
-        var to = Array(resample(dense, count: count + 1).dropLast())
 
-        // Match the direction the user drew in.
-        var area: CGFloat = 0
-        for (a, b) in zip(lasso, lasso.dropFirst() + lasso.prefix(1)) { area += a.x * b.y - b.x * a.y }
-        if area < 0 { to.reverse() }
-
-        // Start the frame at the point nearest to where the lasso starts.
-        let origin = from[0]
-        let nearest = to.indices.min { hypot(to[$0].x - origin.x, to[$0].y - origin.y) < hypot(to[$1].x - origin.x, to[$1].y - origin.y) } ?? 0
-        to = Array(to[nearest...] + to[..<nearest])
-        to.append(to[0])
-
-        func path(_ points: [CGPoint]) -> CGPath {
-            let path = CGMutablePath()
-            path.addLines(between: points.map { CGPoint(x: $0.x - rect.minX, y: $0.y - rect.minY) })
-            return path
+        if processing {
+            setProcessing(true)
+        } else {
+            // Preview / waiting-for-prompt state: chromatic aura rides along the morphing stroke immediately.
+            fade(spotlight, to: 0.13, duration: 0.28)
+            fade(ring, to: 0.96, duration: 0.12)
+            fade(ringShadow, to: 0.80, duration: 0.16)
+            if !reduceMotion {
+                if sweeps.count >= 2 {
+                    fade(sweeps[0], to: 0.28, duration: 0.20)
+                    fade(sweeps[1], to: 0.62, duration: 0.20)
+                }
+            }
         }
-        return (path(from), path(to))
     }
 
-    /// `count` points spaced evenly along a polyline.
-    private static func resample(_ points: [CGPoint], count: Int) -> [CGPoint] {
-        guard points.count > 1, count > 1 else { return Array(repeating: points.first ?? .zero, count: count) }
-        var lengths: [CGFloat] = [0]
-        for (a, b) in zip(points, points.dropFirst()) { lengths.append(lengths.last! + hypot(b.x - a.x, b.y - a.y)) }
-        let total = max(lengths.last!, 0.001)
-        var result: [CGPoint] = []
-        result.reserveCapacity(count)
-        var segment = 0
-        for index in 0..<count {
-            let target = total * CGFloat(index) / CGFloat(count - 1)
-            while segment < points.count - 2, lengths[segment + 1] < target { segment += 1 }
-            let span = max(lengths[segment + 1] - lengths[segment], 0.0001)
-            let t = min(max((target - lengths[segment]) / span, 0), 1)
-            let a = points[segment], b = points[segment + 1]
-            result.append(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
+    private struct CubicSeg {
+        var p0: CGPoint
+        var c1: CGPoint
+        var c2: CGPoint
+        var p3: CGPoint
+
+        func reversed() -> CubicSeg {
+            CubicSeg(p0: p3, c1: c2, c2: c1, p3: p0)
         }
-        return result
+
+        func splitHalf() -> (CubicSeg, CubicSeg) {
+            func mid(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
+                CGPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5)
+            }
+            let m01 = mid(p0, c1)
+            let m12 = mid(c1, c2)
+            let m23 = mid(c2, p3)
+            let m012 = mid(m01, m12)
+            let m123 = mid(m12, m23)
+            let m0123 = mid(m012, m123)
+            return (
+                CubicSeg(p0: p0, c1: m01, c2: m012, p3: m0123),
+                CubicSeg(p0: m0123, c1: m123, c2: m23, p3: p3)
+            )
+        }
+
+        func approxLength() -> CGFloat {
+            var prev = p0
+            var total: CGFloat = 0
+            for step in 1...8 {
+                let t = CGFloat(step) / 8.0
+                let u = 1.0 - t
+                let u2 = u * u, t2 = t * t
+                let pt = CGPoint(
+                    x: u2 * u * p0.x + 3 * u2 * t * c1.x + 3 * u * t2 * c2.x + t2 * t * p3.x,
+                    y: u2 * u * p0.y + 3 * u2 * t * c1.y + 3 * u * t2 * c2.y + t2 * t * p3.y
+                )
+                total += hypot(pt.x - prev.x, pt.y - prev.y)
+                prev = pt
+            }
+            return total
+        }
+    }
+
+    /// Builds a matched pair of exact cubic Bézier CGPaths:
+    /// `to` is Apple's EXACT `RoundedRectangle(style: .continuous)` squircle decomposed via
+    /// lossless de Casteljau subdivision (zero approximation, zero corner overshoot), and `from`
+    /// traces the hand-drawn lasso with chord-length-safe tangents so Core Animation morphs
+    /// smoothly at native display refresh rate directly into pixel-perfect Apple squircle corners.
+    static func smoothMorphPaths(lasso: [CGPoint], rect: CGRect, radius rawRadius: CGFloat) -> (from: CGPath, to: CGPath) {
+        let applePath = continuousRoundedRect(in: rect, radius: rawRadius)
+        var rawSegments: [CubicSeg] = []
+        var current = CGPoint.zero
+        var subpathStart = CGPoint.zero
+
+        applePath.applyWithBlock { elementPtr in
+            let el = elementPtr.pointee
+            switch el.type {
+            case .moveToPoint:
+                current = el.points[0]
+                subpathStart = current
+            case .addLineToPoint:
+                let p = el.points[0]
+                if hypot(p.x - current.x, p.y - current.y) > 0.01 {
+                    let c1 = CGPoint(x: current.x + (p.x - current.x) / 3.0, y: current.y + (p.y - current.y) / 3.0)
+                    let c2 = CGPoint(x: current.x + (p.x - current.x) * 2.0 / 3.0, y: current.y + (p.y - current.y) * 2.0 / 3.0)
+                    rawSegments.append(CubicSeg(p0: current, c1: c1, c2: c2, p3: p))
+                }
+                current = p
+            case .addQuadCurveToPoint:
+                let q = el.points[0], p = el.points[1]
+                let c1 = CGPoint(x: current.x + (q.x - current.x) * 2.0 / 3.0, y: current.y + (q.y - current.y) * 2.0 / 3.0)
+                let c2 = CGPoint(x: p.x + (q.x - p.x) * 2.0 / 3.0, y: p.y + (q.y - p.y) * 2.0 / 3.0)
+                rawSegments.append(CubicSeg(p0: current, c1: c1, c2: c2, p3: p))
+                current = p
+            case .addCurveToPoint:
+                let c1 = el.points[0], c2 = el.points[1], p = el.points[2]
+                rawSegments.append(CubicSeg(p0: current, c1: c1, c2: c2, p3: p))
+                current = p
+            case .closeSubpath:
+                if hypot(subpathStart.x - current.x, subpathStart.y - current.y) > 0.01 {
+                    let c1 = CGPoint(x: current.x + (subpathStart.x - current.x) / 3.0, y: current.y + (subpathStart.y - current.y) / 3.0)
+                    let c2 = CGPoint(x: current.x + (subpathStart.x - current.x) * 2.0 / 3.0, y: current.y + (subpathStart.y - current.y) * 2.0 / 3.0)
+                    rawSegments.append(CubicSeg(p0: current, c1: c1, c2: c2, p3: subpathStart))
+                }
+                current = subpathStart
+            @unknown default:
+                break
+            }
+        }
+
+        // Lossless de Casteljau subdivision on long edges so the lasso morphs evenly along straight sides too.
+        let totalPerimeter = max(rawSegments.reduce(CGFloat(0)) { $0 + $1.approxLength() }, 1)
+        let maxSegLen = max(totalPerimeter / 36.0, 12.0)
+        var targetSegs: [CubicSeg] = []
+        for seg in rawSegments {
+            var queue = [seg]
+            while !queue.isEmpty {
+                let s = queue.removeFirst()
+                if s.approxLength() > maxSegLen && targetSegs.count + queue.count < 80 {
+                    let (a, b) = s.splitHalf()
+                    queue.insert(b, at: 0)
+                    queue.insert(a, at: 0)
+                } else {
+                    targetSegs.append(s)
+                }
+            }
+        }
+        guard !targetSegs.isEmpty else {
+            let localOutline = continuousRoundedRect(in: CGRect(origin: .zero, size: rect.size), radius: rawRadius)
+            return (localOutline, localOutline)
+        }
+
+        // Build closed lasso polyline.
+        let closedLasso: [CGPoint] = {
+            guard lasso.count >= 2 else { return targetSegs.map(\.p0) + [targetSegs[0].p0] }
+            var pts = lasso
+            if let first = pts.first, let last = pts.last, hypot(first.x - last.x, first.y - last.y) > 2 {
+                pts.append(first)
+            }
+            return pts
+        }()
+
+        // Match winding direction of targetSegs to closedLasso so the loop never twists.
+        func signedArea(_ pts: [CGPoint]) -> CGFloat {
+            guard pts.count >= 3 else { return 0 }
+            var a: CGFloat = 0
+            for i in 0..<pts.count {
+                let p1 = pts[i], p2 = pts[(i + 1) % pts.count]
+                a += p1.x * p2.y - p2.x * p1.y
+            }
+            return a
+        }
+        let lassoArea = signedArea(Array(closedLasso.dropLast()))
+        let targetArea = signedArea(targetSegs.map(\.p0))
+        if (lassoArea < 0 && targetArea > 0) || (lassoArea > 0 && targetArea < 0) {
+            targetSegs = targetSegs.reversed().map { $0.reversed() }
+        }
+
+        // Align starting segment to the nearest vertex to lasso[0].
+        let anchor = closedLasso[0]
+        let nearest = targetSegs.indices.min {
+            hypot(targetSegs[$0].p0.x - anchor.x, targetSegs[$0].p0.y - anchor.y) <
+            hypot(targetSegs[$1].p0.x - anchor.x, targetSegs[$1].p0.y - anchor.y)
+        } ?? 0
+        targetSegs = Array(targetSegs[nearest...] + targetSegs[..<nearest])
+
+        // Cumulative arc-length fractions of target segment endpoints.
+        var targetCum: [CGFloat] = [0]
+        targetCum.reserveCapacity(targetSegs.count + 1)
+        for seg in targetSegs {
+            targetCum.append(targetCum.last! + seg.approxLength())
+        }
+        let targetTotal = max(targetCum.last!, 0.001)
+        let fractions = targetCum.dropLast().map { $0 / targetTotal }
+
+        // Resample the closed lasso at those exact fractions.
+        var lassoCum: [CGFloat] = [0]
+        lassoCum.reserveCapacity(closedLasso.count)
+        for i in 0..<(closedLasso.count - 1) {
+            let a = closedLasso[i], b = closedLasso[i + 1]
+            lassoCum.append(lassoCum.last! + hypot(b.x - a.x, b.y - a.y))
+        }
+        let lassoTotal = max(lassoCum.last!, 0.001)
+
+        var src: [CGPoint] = []
+        src.reserveCapacity(fractions.count)
+        var sIdx = 0
+        for frac in fractions {
+            let dist = frac * lassoTotal
+            while sIdx < closedLasso.count - 2, lassoCum[sIdx + 1] < dist { sIdx += 1 }
+            let span = max(lassoCum[sIdx + 1] - lassoCum[sIdx], 0.0001)
+            let t = min(max((dist - lassoCum[sIdx]) / span, 0), 1)
+            let a = closedLasso[sIdx], b = closedLasso[sIdx + 1]
+            src.append(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
+        }
+
+        // Gentle smoothing on sampled lasso points.
+        let n = src.count
+        var smoothSrc = src
+        for i in 0..<n {
+            let prev = src[(i - 1 + n) % n], curr = src[i], next = src[(i + 1) % n]
+            smoothSrc[i] = CGPoint(
+                x: prev.x * 0.14 + curr.x * 0.72 + next.x * 0.14,
+                y: prev.y * 0.14 + curr.y * 0.72 + next.y * 0.14
+            )
+        }
+
+        // Build chord-length-safe cubic Bézier loop for the lasso (handles strictly scaled to chord/3 → zero overshoot).
+        var unitTangents: [CGPoint] = []
+        unitTangents.reserveCapacity(n)
+        for i in 0..<n {
+            let prev = smoothSrc[(i - 1 + n) % n]
+            let next = smoothSrc[(i + 1) % n]
+            let dx = next.x - prev.x, dy = next.y - prev.y
+            let len = max(hypot(dx, dy), 0.001)
+            unitTangents.append(CGPoint(x: dx / len, y: dy / len))
+        }
+
+        let ox = rect.minX, oy = rect.minY
+        let fromPath = CGMutablePath()
+        fromPath.move(to: CGPoint(x: smoothSrc[0].x - ox, y: smoothSrc[0].y - oy))
+        for i in 0..<n {
+            let p1 = smoothSrc[i]
+            let p2 = smoothSrc[(i + 1) % n]
+            let d = hypot(p2.x - p1.x, p2.y - p1.y) / 3.0
+            let t1 = unitTangents[i]
+            let t2 = unitTangents[(i + 1) % n]
+            let c1 = CGPoint(x: p1.x + t1.x * d - ox, y: p1.y + t1.y * d - oy)
+            let c2 = CGPoint(x: p2.x - t2.x * d - ox, y: p2.y - t2.y * d - oy)
+            fromPath.addCurve(to: CGPoint(x: p2.x - ox, y: p2.y - oy), control1: c1, control2: c2)
+        }
+        fromPath.closeSubpath()
+
+        // Exact Apple continuous squircle target path in local rect coordinates.
+        let toPath = CGMutablePath()
+        toPath.move(to: CGPoint(x: targetSegs[0].p0.x - ox, y: targetSegs[0].p0.y - oy))
+        for seg in targetSegs {
+            toPath.addCurve(
+                to: CGPoint(x: seg.p3.x - ox, y: seg.p3.y - oy),
+                control1: CGPoint(x: seg.c1.x - ox, y: seg.c1.y - oy),
+                control2: CGPoint(x: seg.c2.x - ox, y: seg.c2.y - oy)
+            )
+        }
+        toPath.closeSubpath()
+
+        return (fromPath, toPath)
     }
 
     /// A conic gradient spinning behind a rounded-rect stroke mask.
@@ -630,12 +960,26 @@ final class TrailView: NSView {
         let gradient = CAGradientLayer()
         gradient.bounds = CGRect(x: 0, y: 0, width: side, height: side)
         gradient.position = CGPoint(x: container.bounds.midX, y: container.bounds.midY)
-        // Two comets on opposite sides, each fading from clear through the palette to white.
+        // Smooth, symmetrical twin-lobe conic light — zero sharp cutoffs anywhere around the frame.
         let clear = NSColor.white.withAlphaComponent(0).cgColor
-        configureWheel(gradient, period: 1.8,
-                       colors: [clear, Self.blue.cgColor, Self.violet.cgColor, NSColor.white.cgColor, clear,
-                                clear, Self.pink.cgColor, Self.amber.cgColor, NSColor.white.cgColor, clear],
-                       locations: [0.08, 0.26, 0.38, 0.49, 0.5, 0.58, 0.76, 0.88, 0.99, 1])
+        configureWheel(
+            gradient,
+            period: 2.6,
+            colors: [
+                clear,
+                Self.blue.withAlphaComponent(0.60).cgColor,
+                Self.violet.withAlphaComponent(0.90).cgColor,
+                NSColor.white.withAlphaComponent(0.92).cgColor,
+                Self.violet.withAlphaComponent(0.55).cgColor,
+                clear,
+                Self.pink.withAlphaComponent(0.60).cgColor,
+                Self.amber.withAlphaComponent(0.85).cgColor,
+                NSColor.white.withAlphaComponent(0.90).cgColor,
+                Self.pink.withAlphaComponent(0.50).cgColor,
+                clear,
+            ],
+            locations: [0.00, 0.11, 0.20, 0.26, 0.34, 0.48, 0.61, 0.70, 0.76, 0.84, 0.98]
+        )
         container.addSublayer(gradient)
 
         container.setValue(opacity, forKey: "targetOpacity")
@@ -663,53 +1007,60 @@ final class TrailView: NSView {
         band.locations = before
         container.addSublayer(band)
 
-        let pass = CABasicAnimation(keyPath: "locations")
-        pass.fromValue = before
-        pass.toValue = after
-        pass.duration = 1.15
-        pass.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        let loop = CAAnimationGroup()
-        loop.animations = [pass]
-        loop.duration = 1.7   // the pass, then a short rest
-        loop.repeatCount = .infinity
-        loop.beginTime = CACurrentMediaTime() + 0.25
-        band.add(loop, forKey: "shimmer")
+        if !reduceMotion {
+            let pass = CABasicAnimation(keyPath: "locations")
+            pass.fromValue = before
+            pass.toValue = after
+            pass.duration = 1.25
+            pass.timingFunction = Self.smoothInOut
+            let loop = CAAnimationGroup()
+            loop.animations = [pass]
+            loop.duration = 1.85
+            loop.repeatCount = .infinity
+            loop.beginTime = CACurrentMediaTime() + 0.22
+            band.add(loop, forKey: "shimmer")
+        }
         return container
     }
 
     func setProcessing(_ processing: Bool) {
         guard let ring else { return }
         if processing {
-            fade(spotlight, to: 0.16, duration: 0.35)
-            if let shimmer { fade(shimmer, to: 1, duration: 0.3) }
-            for sweep in sweeps {
-                fade(sweep, to: (sweep.value(forKey: "targetOpacity") as? Float) ?? 1, duration: 0.3, delay: 0.2)
+            fade(spotlight, to: 0.18, duration: 0.32)
+            fade(ring, to: 1, duration: 0.22)
+            if let ringShadow { fade(ringShadow, to: 0.9, duration: 0.22) }
+            if !reduceMotion {
+                if let shimmer { fade(shimmer, to: 1, duration: 0.32) }
+                for sweep in sweeps {
+                    fade(sweep, to: (sweep.value(forKey: "targetOpacity") as? Float) ?? 1, duration: 0.32, delay: 0.08)
+                }
+                let breathe = CABasicAnimation(keyPath: "shadowRadius")
+                breathe.fromValue = 6
+                breathe.toValue = 13
+                breathe.duration = 1.05
+                breathe.autoreverses = true
+                breathe.repeatCount = .infinity
+                breathe.timingFunction = Self.smoothInOut
+                ring.add(breathe, forKey: "breathe")
             }
-            let breathe = CABasicAnimation(keyPath: "shadowRadius")
-            breathe.fromValue = 5
-            breathe.toValue = 14
-            breathe.duration = 0.9
-            breathe.autoreverses = true
-            breathe.repeatCount = .infinity
-            breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            ring.add(breathe, forKey: "breathe")
         } else {
             ring.removeAnimation(forKey: "breathe")
-            fade(spotlight, to: 0, duration: 0.5)
-            let finished = sweeps + [shimmer].compactMap { $0 }
-            sweeps = []
-            shimmer = nil
-            for layer in finished {
-                fade(layer, to: 0, duration: 0.4) { layer.removeFromSuperlayer() }
+            fade(spotlight, to: 0.06, duration: 0.48)
+            // Keep sweep/shimmer layers attached (at opacity 0) so follow-up questions can re-trigger them!
+            for layer in sweeps + [shimmer].compactMap({ $0 }) {
+                fade(layer, to: 0, duration: 0.38)
             }
-            // A small "got it" bump, then a quiet outline so it stays clear what the answer refers to.
-            let bump = CAKeyframeAnimation(keyPath: "transform.scale")
-            bump.values = [1, 1.035, 1]
-            bump.keyTimes = [0, 0.4, 1]
-            bump.duration = 0.4
-            bump.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            ring.add(bump, forKey: "bump")
-            fade(ring, to: 0.6, duration: 0.6)
+            if !reduceMotion {
+                let bump = CAKeyframeAnimation(keyPath: "transform.scale")
+                bump.values = [1, 1.018, 1]
+                bump.keyTimes = [0, 0.38, 1]
+                bump.duration = 0.38
+                bump.timingFunction = Self.smoothOut
+                ring.add(bump, forKey: "bump")
+                ringShadow?.add(bump, forKey: "bump")
+            }
+            fade(ring, to: 0.72, duration: 0.48)
+            if let ringShadow { fade(ringShadow, to: 0.55, duration: 0.48) }
         }
     }
 
@@ -717,13 +1068,15 @@ final class TrailView: NSView {
         guard let group = selectionGroup else { return }
         selectionGroup = nil
         ring = nil
+        ringShadow = nil
         shimmer = nil
         sweeps = []
         hasSelection = false
-        if animated {
-            fade(spotlight, to: 0, duration: 0.2)
-            fade(group, to: 0, duration: 0.2) { group.removeFromSuperlayer() }
+        if animated && !reduceMotion {
+            fade(spotlight, to: 0, duration: 0.22)
+            fade(group, to: 0, duration: 0.22) { group.removeFromSuperlayer() }
         } else {
+            spotlight.removeAnimation(forKey: "opacity")
             withoutAnimation { spotlight.opacity = 0 }
             group.removeFromSuperlayer()
         }

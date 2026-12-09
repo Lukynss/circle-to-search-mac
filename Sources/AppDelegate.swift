@@ -1,11 +1,14 @@
 import AppKit
+import UniformTypeIdentifiers
 
-/// Everything that belongs to one circled region: its popover and its Claude process.
+/// Everything that belongs to one circled region: its popover and its active AI session.
 private final class Query {
     let id: UUID
     let panel: ResultPanelController
-    let session = ClaudeSession()
-    var imageURL: URL?
+    var session: AISession?
+    var sessionProvider: AIProvider?
+    var sessionModel: String?
+    var sessionEffort: String?
     var imageData: Data?
 
     init(selection: Selection, id: UUID = UUID()) {
@@ -19,21 +22,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let overlay = OverlayController()
     private let tap = EventTap()
     private let permissions = PermissionsWindowController()
+    private let onboarding = OnboardingWindowController()
     private let settingsWindow = SettingsWindowController()
     private let updateWindow = UpdateWindowController()
     private let updater = Updater.shared
-    private var query: Query?
+
+    private var activeQuery: Query?
+    private var pinnedQueries: [Query] = []
+    private var pendingOCROnly = false
+
     private var tapTimer: Timer?
     private var updateTimer: Timer?
     private var statusLine: NSMenuItem!
     private var modelLine: NSMenuItem!
+    private var captureRectItem: NSMenuItem!
+    private var captureLassoItem: NSMenuItem!
+    private var captureOCRItem: NSMenuItem!
+    private var recentItem: NSMenuItem!
+    private var settingsMenuItem: NSMenuItem!
+    private var permissionsMenuItem: NSMenuItem!
+    private var onboardingMenuItem: NSMenuItem!
+    private var updateMenuItem: NSMenuItem!
+    private var quitMenuItem: NSMenuItem!
     private var recentMenu: NSMenu!
     private var demoBackdrop: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Writing to a claude process that has already exited must not kill the app.
+        // Writing to a CLI subprocess that has already exited must not kill the app.
         signal(SIGPIPE, SIG_IGN)
         ScreenCapture.removeTemporaryFiles()
+        ResultPanel.installGlobalMenuObservers()
+
+        onboarding.onOpenSettings = { [weak self] in self?.settingsWindow.show() }
 
         setUpStatusItem()
         setUpEditMenu()
@@ -46,19 +66,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         tap.start()
-        if !Permissions.accessibility || !Permissions.screenRecording || ClaudeSession.locateCLI() == nil {
+        let hasAnyCLI = ClaudeSession.locateCLI() != nil || CodexCLISession.locateCLI() != nil || GeminiCLISession.locateCLI() != nil
+        if CommandLine.arguments.contains("--onboarding") || !AppSettings.shared.hasCompletedOnboarding {
+            onboarding.show()
+        } else if !Permissions.accessibility || !Permissions.screenRecording || !hasAnyCLI {
             permissions.show()
         }
-        // Accessibility can be granted while we are running; pick it up without a restart.
+
         tapTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             guard let self else { return }
-            if !self.tap.isRunning, Permissions.accessibility, !self.updater.isUpdateRequired { self.tap.start() }
+            if !self.tap.isRunning, Permissions.accessibility { self.tap.start() }
             self.updateStatusLine()
         }
         updateStatusLine()
 
-        // Stay on the newest version: check now and every few hours.
-        updater.onStateChange = { [weak self] state in self?.updateStateChanged(state) }
+        updater.onStateChange = { [weak self] _ in self?.updateStatusLine() }
         updater.check()
         updateTimer = Timer.scheduledTimer(withTimeInterval: 4 * 60 * 60, repeats: true) { [weak self] _ in self?.updater.check() }
         if CommandLine.arguments.contains("--update-now") { updater.updateNow() }
@@ -66,7 +88,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        query?.session.terminate()
+        activeQuery?.session?.terminate()
+        for q in pinnedQueries { q.session?.terminate() }
         ScreenCapture.removeTemporaryFiles()
     }
 
@@ -89,28 +112,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(modelLine)
         menu.addItem(.separator())
 
-        let recent = NSMenuItem(title: "Recent", action: nil, keyEquivalent: "")
-        recentMenu = NSMenu()
-        recent.submenu = recentMenu
-        menu.addItem(recent)
+        captureRectItem = menu.addItem(withTitle: "", action: #selector(captureRectangle), keyEquivalent: "")
+        captureRectItem.target = self
+        captureLassoItem = menu.addItem(withTitle: "", action: #selector(captureLasso), keyEquivalent: "")
+        captureLassoItem.target = self
+        captureOCRItem = menu.addItem(withTitle: "", action: #selector(captureOCROnly), keyEquivalent: "")
+        captureOCRItem.target = self
         menu.addItem(.separator())
 
-        menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
-        menu.addItem(withTitle: "Permissions…", action: #selector(showPermissions), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "").target = self
+        recentItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        recentMenu = NSMenu()
+        recentItem.submenu = recentMenu
+        menu.addItem(recentItem)
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Circle to Search", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+
+        settingsMenuItem = menu.addItem(withTitle: "", action: #selector(showSettings), keyEquivalent: ",")
+        settingsMenuItem.target = self
+        permissionsMenuItem = menu.addItem(withTitle: "", action: #selector(showPermissions), keyEquivalent: "")
+        permissionsMenuItem.target = self
+        onboardingMenuItem = menu.addItem(withTitle: "", action: #selector(showOnboarding), keyEquivalent: "")
+        onboardingMenuItem.target = self
+        updateMenuItem = NSMenuItem(title: "", action: #selector(checkForUpdates), keyEquivalent: "")
+        updateMenuItem.target = self
+        menu.addItem(updateMenuItem)
+        menu.addItem(.separator())
+        quitMenuItem = menu.addItem(withTitle: "", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
+        localizeMenuItems()
+    }
+
+    private func localizeMenuItems() {
+        captureRectItem.title = L10n.t("Capture Region (Rectangle)…", cs: "Vybrat oblast (obdélník)…")
+        captureLassoItem.title = L10n.t("Capture Lasso…", cs: "Vybrat lasem…")
+        captureOCRItem.title = L10n.t("Quick OCR Region (Copy Text)…", cs: "Rychlé OCR (zkopírovat text)…")
+        recentItem.title = L10n.t("Recent", cs: "Poslední")
+        settingsMenuItem.title = L10n.t("Settings…", cs: "Nastavení…")
+        permissionsMenuItem.title = L10n.t("Permissions…", cs: "Oprávnění…")
+        onboardingMenuItem.title = L10n.t("Show Onboarding…", cs: "Průvodce (Onboarding)…")
+        quitMenuItem.title = L10n.t("Quit Circle to Search", cs: "Ukončit Circle to Search")
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        localizeMenuItems()
         updateStatusLine()
-        modelLine.title = "Claude \(AppSettings.shared.modelLabel)"
+        modelLine.title = AppSettings.shared.providerAndModelLabel
+        updateMenuItem.title = updater.hasUpdate
+            ? L10n.t("Update Available (\(updater.behindCount) newer)…", cs: "Aktualizace k dispozici (\(updater.behindCount) novějších)…")
+            : L10n.t("Check for Updates…", cs: "Zkontrolovat aktualizace…")
 
         recentMenu.removeAllItems()
         let entries = HistoryStore.shared.entries
         if entries.isEmpty {
-            let empty = NSMenuItem(title: "Nothing yet", action: nil, keyEquivalent: "")
+            let empty = NSMenuItem(title: L10n.t("Nothing yet", cs: "Zatím nic"), action: nil, keyEquivalent: "")
             empty.isEnabled = false
             recentMenu.addItem(empty)
             return
@@ -129,25 +182,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             recentMenu.addItem(item)
         }
         recentMenu.addItem(.separator())
-        recentMenu.addItem(withTitle: "Clear Recent", action: #selector(clearHistory), keyEquivalent: "").target = self
+        recentMenu.addItem(withTitle: L10n.t("Clear Recent", cs: "Vymazat historii"), action: #selector(clearHistory), keyEquivalent: "").target = self
     }
 
     private func updateStatusLine() {
-        if updater.isUpdateRequired {
-            statusLine.title = "Update required"
-        } else if !Permissions.accessibility {
-            statusLine.title = "Needs Accessibility permission"
+        if !Permissions.accessibility {
+            statusLine.title = L10n.t("Needs Accessibility permission", cs: "Vyžaduje oprávnění Zpřístupnění")
         } else if !Permissions.screenRecording {
-            statusLine.title = "Needs Screen Recording permission"
+            statusLine.title = L10n.t("Needs Screen Recording permission", cs: "Vyžaduje oprávnění Záznam obrazovky")
         } else if !tap.isRunning {
-            statusLine.title = "Starting…"
+            statusLine.title = L10n.t("Starting…", cs: "Spouštění…")
         } else {
-            statusLine.title = "Hold \(AppSettings.shared.triggerLabel) and circle anything"
+            statusLine.title = L10n.t(
+                "Hold \(AppSettings.shared.triggerLabel) and circle anything",
+                cs: "Podrž \(AppSettings.shared.triggerLabel) a zakroužkuj cokoliv"
+            )
         }
     }
 
-    /// An accessory app has no visible menu bar, but ⌘C/⌘V/⌘A in the follow-up field
-    /// are still routed through the main menu's key equivalents.
     private func setUpEditMenu() {
         let main = NSMenu()
         let editItem = NSMenuItem()
@@ -163,11 +215,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func showPermissions() { permissions.show() }
+    @objc private func showOnboarding() { onboarding.show() }
     @objc private func showSettings() { settingsWindow.show() }
     @objc private func clearHistory() { HistoryStore.shared.clear() }
 
+    @objc private func captureRectangle() {
+        guard tap.isRunning else { permissions.show(); return }
+        pendingOCROnly = false
+        tap.startManualCapture(rectangle: true)
+    }
+
+    @objc private func captureLasso() {
+        guard tap.isRunning else { permissions.show(); return }
+        pendingOCROnly = false
+        tap.startManualCapture(rectangle: false)
+    }
+
+    @objc private func captureOCROnly() {
+        guard tap.isRunning else { permissions.show(); return }
+        pendingOCROnly = true
+        tap.startManualCapture(rectangle: true)
+    }
+
     @objc private func checkForUpdates() {
-        if updater.isUpdateRequired {
+        if updater.hasUpdate {
             updateWindow.show()
         } else {
             settingsWindow.show()
@@ -175,60 +246,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // MARK: Updates
-
-    /// An out-of-date copy does nothing but ask to be updated.
-    private func updateStateChanged(_ state: Updater.State) {
-        if case .required = state {
-            closeQuery()
-            overlay.cancel()
-            tap.stop()
-            updateWindow.show()
-        } else {
-            updateWindow.close()
-            if Permissions.accessibility { tap.start() }
-        }
-        updateStatusLine()
-    }
-
     // MARK: Gesture
 
     private func wireGesture() {
         tap.onArm = { [weak self] point in self?.overlay.arm(at: point) }
         tap.onPointerMove = { [weak self] point in self?.overlay.pointerMoved(to: point) }
-        tap.onBegin = { [weak self] point in
+        tap.onBegin = { [weak self] point, isRectangle in
             guard let self else { return }
-            self.closeQuery()
-            self.overlay.begin(at: point)
+            self.releaseActiveQueryForNewCapture()
+            self.overlay.begin(at: point, rectangle: isRectangle)
         }
-        tap.onDrag = { [weak self] point in self?.overlay.addPoint(point) }
-        tap.onCancel = { [weak self] in self?.overlay.cancel() }
+        tap.onDrag = { [weak self] point, isRectangle in
+            self?.overlay.addPoint(point, rectangle: isRectangle)
+        }
+        tap.onCancel = { [weak self] in
+            self?.pendingOCROnly = false
+            self?.overlay.cancel()
+        }
         tap.onFinish = { [weak self] in
-            guard let self, let selection = self.overlay.finish() else { return }
+            guard let self else { return }
+            let autoSend = !AppSettings.shared.waitForPrompt && !self.pendingOCROnly
+            guard let selection = self.overlay.finish(processing: autoSend) else {
+                self.pendingOCROnly = false
+                return
+            }
             self.haptic()
-            self.startQuery(selection, image: nil)
+            let ocrOnly = self.pendingOCROnly
+            self.pendingOCROnly = false
+            self.startQuery(selection, image: nil, ocrOnly: ocrOnly)
         }
         tap.onDoubleTap = { [weak self] point in self?.captureWindow(at: point) }
         tap.onIdleMouseDown = { [weak self] point in
-            guard let self, let query = self.query, !query.panel.model.isPinned, !query.panel.contains(point) else { return }
-            self.closeQuery()
+            guard let self else { return }
+            // Never dismiss while any NSMenu (model/effort, context menu) or modal panel (Save) is active.
+            if ResultPanel.shouldIgnoreDismissEvents { return }
+            // Clicking inside any open panel (active or pinned) should never dismiss anything.
+            if let active = self.activeQuery, active.panel.contains(point) { return }
+            if self.pinnedQueries.contains(where: { $0.panel.contains(point) }) { return }
+            if let active = self.activeQuery, !active.panel.model.isPinned {
+                self.closeQuery(active)
+            }
+            // Also dismiss any previously-pinned query whose pin was toggled back off.
+            for unpinned in self.pinnedQueries where !unpinned.panel.model.isPinned {
+                self.closeQuery(unpinned)
+            }
         }
         tap.onEscape = { [weak self] in
-            // A pinned popover only reacts to Esc while it has the keyboard.
-            guard let self, let query = self.query, !query.panel.model.isPinned || query.panel.isKey else { return false }
-            self.closeQuery()
-            return true
+            guard let self else { return false }
+            // Let Esc dismiss an open NSMenu or modal panel (e.g. NSSavePanel) first.
+            if ResultPanel.shouldIgnoreEscapeEvents { return false }
+            // If another window of our app (Settings, Onboarding, Permissions, Update) has key focus,
+            // let that window handle Esc instead of closing a background popover.
+            if let keyWindow = NSApp.keyWindow, !(keyWindow is ResultPanel) { return false }
+            // First check if any pinned panel has key focus.
+            if let keyPinned = self.pinnedQueries.first(where: { $0.panel.isKey }) {
+                if keyPinned.panel.model.isLoading {
+                    keyPinned.panel.model.onStop?()
+                } else {
+                    self.closeQuery(keyPinned)
+                }
+                return true
+            }
+            // Otherwise handle the active query if it's unpinned or has key focus.
+            if let active = self.activeQuery,
+               !active.panel.model.isPinned || active.panel.isKey {
+                if active.panel.model.isLoading {
+                    active.panel.model.onStop?()
+                } else {
+                    self.closeQuery(active)
+                }
+                return true
+            }
+            // Finally handle any previously-pinned query that was unpinned.
+            if let unpinned = self.pinnedQueries.last(where: { !$0.panel.model.isPinned }) {
+                if unpinned.panel.model.isLoading {
+                    unpinned.panel.model.onStop?()
+                } else {
+                    self.closeQuery(unpinned)
+                }
+                return true
+            }
+            return false
         }
     }
 
-    /// Double-tap: frame the whole window under the pointer (or the screen, if there is none).
     private func captureWindow(at point: CGPoint) {
         guard let screen = Geo.screen(containing: point) else { return }
-        closeQuery()
+        releaseActiveQueryForNewCapture()
         let frame = (WindowFinder.windowFrame(at: point) ?? screen.frame).intersection(screen.frame)
-        guard let selection = overlay.select(rect: frame, from: point) else { return }
+        let autoSend = !AppSettings.shared.waitForPrompt
+        guard let selection = overlay.select(rect: frame, from: point, processing: autoSend) else { return }
         haptic()
-        startQuery(selection, image: nil)
+        startQuery(selection, image: nil, ocrOnly: false)
     }
 
     private func haptic() {
@@ -236,68 +345,170 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
     }
 
-    // MARK: Query
+    // MARK: Query Wiring & Lifecycle
 
-    /// Hooks a query's popover and Claude session together.
+    /// Keeps pinned active query alive in `pinnedQueries`; otherwise closes it cleanly.
+    private func releaseActiveQueryForNewCapture(keepSelection: Bool = false) {
+        guard let active = activeQuery else {
+            if !keepSelection { overlay.dismissSelection() }
+            return
+        }
+        if active.panel.model.isPinned {
+            activeQuery = nil
+            if !pinnedQueries.contains(where: { $0 === active }) {
+                pinnedQueries.append(active)
+            }
+            if !keepSelection { overlay.dismissSelection() }
+        } else {
+            closeQuery(active, keepSelection: keepSelection)
+        }
+    }
+
     private func wire(_ query: Query) {
         let model = query.panel.model
         query.panel.onClose = { [weak self, weak query] in
-            guard let self, let query, self.query === query else { return }
-            self.closeQuery()
+            guard let self, let query else { return }
+            self.closeQuery(query)
         }
-        model.onSend = { [weak query, weak model] prompt in
-            guard let query, let model else { return }
-            if query.session.isStarted {
-                query.session.ask(prompt)
-            } else if let image = query.imageData {
-                // Reopened from history: the old process is gone, so start a new one and
-                // give it the conversation so far.
-                query.session.start(image: image, prompt: Self.resumePrompt(for: model.messages.dropLast(), question: prompt))
-            } else {
-                model.isLoading = false
-                model.errorText = "The screenshot for this answer is no longer available."
-            }
+        model.onOpenSettings = { [weak self] in
+            self?.settingsWindow.show(tab: 1)
+        }
+        model.onSend = { [weak self, weak query] prompt in
+            guard let self, let query else { return }
+            self.sendPrompt(prompt, on: query)
+        }
+        model.onStop = { [weak self, weak query] in
+            guard let self, let query else { return }
+            query.session?.cancelCurrentTurn()
+            query.panel.model.isLoading = false
+            query.panel.model.statusText = nil
+            if self.activeQuery === query { self.overlay.setProcessing(false) }
+        }
+        model.onRetry = { [weak self, weak query] in
+            guard let self, let query else { return }
+            let retryPrompt = query.panel.model.lastPromptSent ?? AIPrompts.firstPrompt
+            query.panel.model.errorText = nil
+            query.panel.model.isLoading = true
+            // Force a fresh session on retry.
+            query.session?.terminate()
+            query.session = nil
+            self.sendPrompt(retryPrompt, on: query)
         }
         model.onCopyText = { [weak query, weak model] in
             guard let query, let data = query.imageData,
                   let image = NSImage(data: data)?.cgImage(forProposedRect: nil, context: nil, hints: nil),
-                  model?.copyTextFeedback != ResultModel.readingText else { return }
+                  model?.isReadingText != true else { return }
+            model?.isReadingText = true
             model?.copyTextFeedback = ResultModel.readingText
             TextRecognizer.recognize(image) { text in
                 guard !text.isEmpty else {
-                    model?.flashCopyTextFeedback("No text found")
+                    model?.flashCopyTextFeedback(L10n.t("No text found", cs: "Text nenalezen"))
                     return
                 }
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
-                model?.flashCopyTextFeedback("Copied")
+                model?.flashCopyTextFeedback(L10n.t("Copied", cs: "Zkopírováno"))
             }
         }
-        query.session.onDelta = { [weak model] delta in model?.appendToAnswer(delta) }
-        query.session.onStatus = { [weak model] status in model?.statusText = status }
-        query.session.onTurnEnd = { [weak self, weak query, weak model] in
-            model?.isLoading = false
-            if self?.query === query { self?.overlay.setProcessing(false) }
+        model.onCopyImage = { [weak query, weak model] in
+            guard let query, let data = query.imageData, let nsImage = NSImage(data: data) else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.writeObjects([nsImage])
+            NSPasteboard.general.setData(data, forType: .png)
+            model?.flashImageFeedback(L10n.t("Copied", cs: "Zkopírováno"))
         }
-        query.session.onError = { [weak self, weak query, weak model] message in
+        model.onSaveImage = { [weak query, weak model] in
+            guard let query, let data = query.imageData else { return }
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.png]
+            panel.nameFieldStringValue = "circle-to-search.png"
+            // Float above the popover so ResultPanel never covers the Save dialog.
+            panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 2)
+            ResultPanel.isPresentingModal = true
+            defer {
+                ResultPanel.isPresentingModal = false
+                ResultPanel.lastMenuCloseTime = CACurrentMediaTime()
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            if panel.runModal() == .OK, let url = panel.url {
+                try? data.write(to: url, options: .atomic)
+                model?.flashImageFeedback(L10n.t("Saved", cs: "Uloženo"))
+            }
+        }
+    }
+
+    private func sendPrompt(_ prompt: String, on query: Query) {
+        let model = query.panel.model
+        guard let imageData = query.imageData else {
+            model.isLoading = false
+            model.errorText = L10n.t(
+                "The screenshot for this answer is no longer available.",
+                cs: "Snímek obrazovky pro tuto odpověď již není k dispozici."
+            )
+            return
+        }
+
+        if activeQuery === query {
+            overlay.setProcessing(true)
+        }
+
+        let sameConfig = query.sessionProvider == model.selectedProvider
+            && query.sessionModel == model.selectedModel
+            && query.sessionEffort == model.selectedEffort
+
+        // Reuse existing live session if same provider/model and still alive.
+        if let existing = query.session, sameConfig, existing.isStarted,
+           (existing.isRunning || !existing.provider.isCLI) {
+            existing.ask(prompt)
+            return
+        }
+
+        // Start a fresh session (first turn, switched provider/model, dead CLI, or reopened from history).
+        query.session?.terminate()
+        let session = AISessionFactory.make(
+            provider: model.selectedProvider,
+            model: model.selectedModel,
+            effort: model.selectedEffort
+        )
+        session.onDelta = { [weak model] delta in model?.appendToAnswer(delta) }
+        session.onStatus = { [weak model] status in model?.statusText = status }
+        session.onTurnEnd = { [weak self, weak query, weak model] in
             model?.isLoading = false
+            model?.statusText = nil
+            if self?.activeQuery === query { self?.overlay.setProcessing(false) }
+        }
+        session.onError = { [weak self, weak query, weak model] message in
+            model?.isLoading = false
+            model?.statusText = nil
             model?.errorText = message
-            if self?.query === query { self?.overlay.setProcessing(false) }
+            if self?.activeQuery === query { self?.overlay.setProcessing(false) }
         }
+
+        query.session = session
+        query.sessionProvider = model.selectedProvider
+        query.sessionModel = model.selectedModel
+        query.sessionEffort = model.selectedEffort
+
+        // Include earlier turns if continuing a conversation after switching models or reopening history.
+        let earlierMessages = model.messages.dropLast(model.messages.last?.isUser == true ? 1 : 0)
+            .map { (isUser: $0.isUser, text: $0.text) }
+        let startPrompt = earlierMessages.isEmpty
+            ? prompt
+            : AIPrompts.resumePrompt(for: earlierMessages, question: prompt)
+
+        session.start(image: imageData, prompt: startPrompt)
     }
 
-    private static func resumePrompt(for earlier: ArraySlice<ResultModel.Message>, question: String) -> String {
-        let transcript = earlier.map { ($0.isUser ? "User: " : "You: ") + $0.text }.joined(separator: "\n\n")
-        return "Earlier in this conversation about the attached screenshot:\n\n\(transcript)\n\nNow answer this: \(question)"
-    }
-
-    /// `image` is only supplied by the scripted demo; normally the selection is captured live.
-    private func startQuery(_ selection: Selection, image providedImage: CGImage?) {
-        closeQuery(keepSelection: true)
+    private func startQuery(_ selection: Selection, image providedImage: CGImage?, ocrOnly: Bool = false) {
+        releaseActiveQueryForNewCapture(keepSelection: true)
         let query = Query(selection: selection)
-        self.query = query
+        activeQuery = query
         wire(query)
+        query.panel.model.isCapturing = true
+        query.panel.model.isLoading = false
         query.panel.show()
+        // Keep the selection overlay anchored visibly right beneath the popover.
+        overlay.keepSelectionVisible(below: query.panel.windowNumber)
 
         Task { @MainActor [weak self, weak query] in
             do {
@@ -307,72 +518,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 } else {
                     image = try await ScreenCapture.capture(selection)
                 }
-                guard let self, let query, self.query === query else { return }
-                let url = try ScreenCapture.writePNG(image)
-                let data = try Data(contentsOf: url)
-                query.imageURL = url
+                guard let self, let query, self.activeQuery === query else { return }
+                let data = try ScreenCapture.encodePNG(image)
                 query.imageData = data
-                query.session.start(image: data)
+                query.panel.model.previewImage = NSImage(data: data)
+                query.panel.model.previewPixelSize = CGSize(width: image.width, height: image.height)
+                query.panel.model.isCapturing = false
+
+                if ocrOnly {
+                    query.panel.model.onCopyText?()
+                    self.overlay.setProcessing(false)
+                } else if !AppSettings.shared.waitForPrompt {
+                    query.panel.model.ask(nil)
+                }
             } catch {
-                guard let self, let query, self.query === query else { return }
+                guard let self, let query, self.activeQuery === query else { return }
+                query.panel.model.isCapturing = false
                 query.panel.model.isLoading = false
                 self.overlay.setProcessing(false)
                 if Permissions.screenRecording {
-                    query.panel.model.errorText = "Screen capture failed: \(error.localizedDescription)"
+                    query.panel.model.errorText = L10n.t(
+                        "Screen capture failed: \(error.localizedDescription)",
+                        cs: "Snímání obrazovky selhalo: \(error.localizedDescription)"
+                    )
                 } else {
-                    query.panel.model.errorText = "Circle to Search needs Screen Recording permission to see what you circled."
+                    query.panel.model.errorText = L10n.t(
+                        "Circle to Search needs Screen Recording permission to see what you circled.",
+                        cs: "Circle to Search potřebuje oprávnění Záznam obrazovky, aby vidělo tvůj výběr."
+                    )
                     self.permissions.show()
                 }
             }
         }
     }
 
-    /// Brings a past conversation back in a popover near the middle of the screen.
     @objc private func reopen(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? UUID,
               let entry = HistoryStore.shared.entries.first(where: { $0.id == id }),
               let screen = NSScreen.main else { return }
-        closeQuery()
+        releaseActiveQueryForNewCapture()
         let visible = screen.visibleFrame
         let anchor = CGRect(x: visible.midX - 224, y: visible.midY + 170, width: 0, height: 0)
         let query = Query(selection: Selection(rect: anchor, screen: screen), id: entry.id)
         query.imageData = entry.image
+        query.panel.model.previewImage = NSImage(data: entry.image)
+        if let nsImg = query.panel.model.previewImage {
+            if let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                query.panel.model.previewPixelSize = CGSize(width: cg.width, height: cg.height)
+            } else {
+                query.panel.model.previewPixelSize = nsImg.size
+            }
+        }
+        if let provider = AIProvider(rawValue: entry.providerRaw) {
+            query.panel.model.selectedProvider = provider
+            query.panel.model.selectedModel = entry.model
+        }
         query.panel.model.messages = entry.messages
         query.panel.model.isLoading = false
-        self.query = query
+        activeQuery = query
         wire(query)
         query.panel.show()
     }
 
-    private func closeQuery(keepSelection: Bool = false) {
-        guard let query else {
-            if !keepSelection { overlay.dismissSelection() }
-            return
+    private func closeQuery(_ query: Query, keepSelection: Bool = false) {
+        let wasActive = (activeQuery === query)
+        if wasActive {
+            activeQuery = nil
+        } else {
+            pinnedQueries.removeAll { $0 === query }
         }
-        self.query = nil
         if let image = query.imageData {
-            HistoryStore.shared.save(id: query.id, messages: query.panel.model.messages, image: image)
+            HistoryStore.shared.save(
+                id: query.id,
+                messages: query.panel.model.messages,
+                image: image,
+                provider: query.panel.model.selectedProvider,
+                model: query.panel.model.selectedModel
+            )
         }
-        query.session.terminate()
+        query.session?.terminate()
+        query.session = nil
         query.panel.onClose = nil
         query.panel.close()
-        if let url = query.imageURL { try? FileManager.default.removeItem(at: url) }
-        if !keepSelection { overlay.dismissSelection() }
+        if wasActive && !keepSelection { overlay.dismissSelection() }
     }
 
     // MARK: Scripted demo
 
-    /// `--demo [--image file.png] [--snapshot out-prefix] [--ask question] [--backdrop] [--bottom]` draws a lasso
-    /// by itself and runs the full pipeline, without the event tap or a live screen
-    /// capture. Useful for trying the look and the Claude round-trip before any
-    /// permission has been granted.
     private struct DemoOptions {
         var imagePath: String?
         var snapshotPrefix: String?
         var followUp: String?
-        /// Puts a plain half-dark, half-light card behind the overlay and draws slowly.
         var backdrop = false
-        /// Draws the lasso against the bottom edge of the screen.
         var atBottom = false
 
         init?(arguments: [String]) {
@@ -412,7 +649,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         overlay.arm(at: CGPoint(x: center.x + 170, y: center.y))
         Timer.scheduledTimer(withTimeInterval: 1.0 / 120, repeats: true) { [weak self] timer in
             guard let self else { return timer.invalidate() }
-            // A slightly wobbly, overshooting ellipse, the way a hand draws one.
             let t = Double(step) / Double(steps)
             let angle = t * 2.15 * .pi
             let wobble = 1 + 0.05 * sin(angle * 3)
@@ -424,15 +660,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             step += 1
             guard step > steps else { return }
             timer.invalidate()
-            guard let selection = self.overlay.finish() else { return }
+            guard let selection = self.overlay.finish(processing: true) else { return }
             let image = options.imagePath.flatMap { NSImage(contentsOfFile: $0)?.cgImage(forProposedRect: nil, context: nil, hints: nil) }
             self.startQuery(selection, image: image)
             self.finishDemo(options)
         }
     }
 
-    /// With `--snapshot`, the demo also exercises the follow-up, text recognition and
-    /// history, writes what happened next to the snapshot prefix, and quits.
     private func finishDemo(_ options: DemoOptions) {
         guard let prefix = options.snapshotPrefix else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
@@ -440,8 +674,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
             self?.report(to: prefix + "-answer.txt")
-            // Same recognizer as "Copy text", but written to a file so the demo leaves the clipboard alone.
-            if let data = self?.query?.imageData,
+            if let data = self?.activeQuery?.imageData,
                let image = NSImage(data: data)?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
                 TextRecognizer.recognize(image) { text in
                     try? text.write(toFile: prefix + "-ocr.txt", atomically: true, encoding: .utf8)
@@ -449,17 +682,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
-            if let question = options.followUp { self?.query?.panel.model.ask(question) }
+            if let question = options.followUp { self?.activeQuery?.panel.model.ask(question) }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 32) { [weak self] in
             guard let self else { return }
             if options.followUp != nil { self.report(to: prefix + "-followup.txt") }
-            // Close, then reopen from history and ask once more to prove the conversation survives.
-            self.closeQuery()
+            if let q = self.activeQuery { self.closeQuery(q) }
             self.menuNeedsUpdate(self.recentMenu)
             if let item = self.recentMenu.items.first(where: { $0.representedObject is UUID }) {
                 self.reopen(item)
-                self.query?.panel.model.ask("Repeat your very first answer in exactly three words.")
+                self.activeQuery?.panel.model.ask("Repeat your very first answer in exactly three words.")
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 42) { [weak self] in
@@ -469,7 +701,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func report(to path: String) {
-        guard let query else { return }
+        guard let query = activeQuery else { return }
         let model = query.panel.model
         let lines = model.messages.map { ($0.isUser ? "USER: " : "CLAUDE: ") + $0.text }
             + ["loading=\(model.isLoading) error=\(model.errorText ?? "none") frame=\(query.panel.frame) "
@@ -485,7 +717,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 private extension NSSize {
-    /// Scales the size down, keeping its proportions, so it is at most `maxHeight` tall.
     func clamped(maxHeight: CGFloat) -> NSSize {
         guard height > maxHeight, height > 0 else { return self }
         return NSSize(width: width * maxHeight / height, height: maxHeight)

@@ -3,8 +3,6 @@ import Vision
 
 /// On-device text recognition for the "Copy text" action. Nothing leaves the Mac.
 enum TextRecognizer {
-    /// Vision runs one recognition at a time anyway; a serial queue keeps a request
-    /// made during the warm-up waiting in line instead of tying up a second thread.
     private static let queue = DispatchQueue(label: "local.circletosearch.ocr", qos: .userInitiated)
 
     static func recognize(_ image: CGImage, completion: @escaping (String) -> Void) {
@@ -14,9 +12,6 @@ enum TextRecognizer {
         }
     }
 
-    /// The first recognition in a newly built copy of the app takes close to a minute,
-    /// because the system compiles the text model for it; later ones take a fraction of
-    /// a second. Paying that cost at launch keeps "Copy text" quick when it is used.
     static func warmUp() {
         queue.async {
             guard let context = CGContext(data: nil, width: 240, height: 80, bitsPerComponent: 8, bytesPerRow: 0,
@@ -42,39 +37,135 @@ enum TextRecognizer {
     }
 }
 
-/// Recent questions, so an answer can be brought back after its popover is closed.
-/// Kept in memory only: quitting the app forgets everything, screenshots included.
+/// Recent questions so past answers can be reopened and continued.
+/// Supports optional disk persistence under ~/Library/Application Support/CircleToSearch.
 final class HistoryStore {
+    struct StoredMessage: Codable {
+        let isUser: Bool
+        let text: String
+    }
+
     struct Entry {
         let id: UUID
         var date: Date
         var messages: [ResultModel.Message]
         let image: Data
+        var providerRaw: String
+        var model: String
 
-        /// First line of the first answer, for the menu.
         var title: String {
-            let answer = messages.first(where: { !$0.isUser })?.text ?? ""
-            let line = answer.split(whereSeparator: \.isNewline).first.map(String.init) ?? "Untitled"
+            let firstText = messages.first(where: { !$0.isUser && !$0.text.isEmpty })?.text
+                ?? messages.first(where: { $0.isUser && !$0.text.isEmpty })?.text
+                ?? "Untitled"
+            let line = firstText.split(whereSeparator: \.isNewline).first.map(String.init) ?? "Untitled"
             let plain = line.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
             return plain.count > 48 ? String(plain.prefix(47)) + "…" : plain
         }
     }
 
+    private struct DiskEntry: Codable {
+        let id: UUID
+        let date: Date
+        let messages: [StoredMessage]
+        let providerRaw: String
+        let model: String
+    }
+
     static let shared = HistoryStore()
-    private static let limit = 12
+    private static let limit = 24
 
     private(set) var entries: [Entry] = []
+    private let storageDirectory: URL?
 
-    /// Adds a conversation, or updates it if it was reopened from history.
-    func save(id: UUID, messages: [ResultModel.Message], image: Data) {
+    init(storageDirectory: URL? = HistoryStore.defaultStorageDirectory()) {
+        self.storageDirectory = storageDirectory
+        if AppSettings.shared.persistHistory { loadFromDisk() }
+    }
+
+    private static func defaultStorageDirectory() -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("CircleToSearch/history", isDirectory: true)
+    }
+
+    func save(id: UUID, messages: [ResultModel.Message], image: Data,
+              provider: AIProvider = AppSettings.shared.provider,
+              model: String = AppSettings.shared.model) {
         guard messages.contains(where: { !$0.isUser && !$0.text.isEmpty }) else { return }
         entries.removeAll { $0.id == id }
-        entries.insert(Entry(id: id, date: Date(), messages: messages, image: image), at: 0)
-        if entries.count > Self.limit { entries.removeLast(entries.count - Self.limit) }
+        entries.insert(Entry(id: id, date: Date(), messages: messages, image: image,
+                             providerRaw: provider.rawValue, model: model), at: 0)
+        if entries.count > Self.limit {
+            entries.removeLast(entries.count - Self.limit)
+        }
+        if AppSettings.shared.persistHistory {
+            persistToDisk()
+        }
+    }
+
+    func search(_ query: String) -> [Entry] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return entries }
+        return entries.filter { entry in
+            entry.messages.contains { $0.text.lowercased().contains(q) }
+        }
     }
 
     func clear() {
         entries.removeAll()
+        if let dir = storageDirectory {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    private func persistToDisk() {
+        guard let dir = storageDirectory else { return }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let diskEntries = entries.map { entry in
+            DiskEntry(
+                id: entry.id,
+                date: entry.date,
+                messages: entry.messages.map { StoredMessage(isUser: $0.isUser, text: $0.text) },
+                providerRaw: entry.providerRaw,
+                model: entry.model
+            )
+        }
+        if let json = try? JSONEncoder().encode(diskEntries) {
+            try? json.write(to: dir.appendingPathComponent("index.json"), options: .atomic)
+        }
+        let validIDs = Set(entries.map(\.id))
+        for entry in entries {
+            let imgURL = dir.appendingPathComponent("\(entry.id.uuidString).png")
+            if !fm.fileExists(atPath: imgURL.path) {
+                try? entry.image.write(to: imgURL, options: .atomic)
+            }
+        }
+        // Clean up orphaned PNG files beyond the retention limit.
+        if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for file in files where file.pathExtension == "png" {
+                let name = file.deletingPathExtension().lastPathComponent
+                if let uuid = UUID(uuidString: name), !validIDs.contains(uuid) {
+                    try? fm.removeItem(at: file)
+                }
+            }
+        }
+    }
+
+    private func loadFromDisk() {
+        guard let dir = storageDirectory else { return }
+        let indexURL = dir.appendingPathComponent("index.json")
+        guard let data = try? Data(contentsOf: indexURL),
+              let diskEntries = try? JSONDecoder().decode([DiskEntry].self, from: data) else { return }
+        var loaded: [Entry] = []
+        for item in diskEntries.prefix(Self.limit) {
+            let imgURL = dir.appendingPathComponent("\(item.id.uuidString).png")
+            guard let imgData = try? Data(contentsOf: imgURL) else { continue }
+            let msgs = item.messages.map { ResultModel.Message(isUser: $0.isUser, text: $0.text) }
+            loaded.append(Entry(id: item.id, date: item.date, messages: msgs, image: imgData,
+                                providerRaw: item.providerRaw, model: item.model))
+        }
+        entries = loaded
     }
 }
 
@@ -87,7 +178,6 @@ enum WindowFinder {
         guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return nil }
         let ownPID = ProcessInfo.processInfo.processIdentifier
 
-        // The list is ordered front to back, so the first hit is the one the user sees.
         for window in windows {
             guard (window[kCGWindowLayer as String] as? Int) == 0,
                   (window[kCGWindowOwnerPID as String] as? Int32) != ownPID,

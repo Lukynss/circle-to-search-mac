@@ -1,90 +1,45 @@
 import Foundation
 
-/// One conversation with the local `claude` CLI about one screenshot.
-///
-/// The CLI runs headless (`-p`) with JSON streaming in both directions. The image
-/// goes in as a base64 content block on stdin, so the first token arrives in about
-/// a second. The process stays alive while the popover is open, which makes
-/// follow-up questions instant and keeps the image in context.
-///
-/// The only tool Claude gets is web search, and it is told to use it only on request.
-final class ClaudeSession {
-    var onDelta: ((String) -> Void)?
-    /// A short note about what Claude is doing between pieces of text ("Searching the web…"), or nil.
-    var onStatus: ((String?) -> Void)?
-    var onTurnEnd: (() -> Void)?
-    var onError: ((String) -> Void)?
+/// Common interface for all AI backends (CLI-based and direct HTTP streaming APIs).
+protocol AISession: AnyObject {
+    var provider: AIProvider { get }
+    var model: String { get }
+    var isStarted: Bool { get }
+    var isRunning: Bool { get }
 
-    private(set) var isStarted = false
-    private var process: Process?
-    private var stdin: FileHandle?
-    private var buffer = Data()
-    private var stderrTail = ""
-    private var turnOpen = false
-    private var turnHasText = false
-    private var messageHasText = false
-    private var stopReason: String?
-    private var terminated = false
-    private let writeQueue = DispatchQueue(label: "circle-to-search.claude-stdin")
+    var onDelta: ((String) -> Void)? { get set }
+    var onStatus: ((String?) -> Void)? { get set }
+    var onTurnEnd: (() -> Void)? { get set }
+    var onError: ((String) -> Void)? { get set }
 
-    // MARK: Locating the CLI
+    func start(image: Data, prompt: String)
+    func ask(_ question: String)
+    /// Cancels only the current generation turn if possible, or terminates cleanly.
+    func cancelCurrentTurn()
+    func terminate()
+}
 
-    private static var cachedPath: String?
-
-    static func locateCLI() -> String? {
-        if let cachedPath, FileManager.default.isExecutableFile(atPath: cachedPath) { return cachedPath }
-        let home = NSHomeDirectory()
-        let candidates = [
-            "\(home)/.local/bin/claude",
-            "\(home)/.claude/local/claude",
-            "/opt/homebrew/bin/claude",
-            "/usr/local/bin/claude",
-            "\(home)/.npm-global/bin/claude",
-            "\(home)/.bun/bin/claude",
-        ]
-        if let hit = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
-            cachedPath = hit
-            return hit
-        }
-        // Last resort: ask the user's login shell, which knows their real PATH.
-        let shell = Process()
-        shell.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        shell.arguments = ["-lic", "command -v claude"]
-        let out = Pipe()
-        shell.standardOutput = out
-        shell.standardError = FileHandle.nullDevice
-        shell.standardInput = FileHandle.nullDevice
-        guard (try? shell.run()) != nil else { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        shell.waitUntilExit()
-        let path = String(decoding: data, as: UTF8.self)
-            .split(whereSeparator: \.isNewline).last.map(String.init)?
-            .trimmingCharacters(in: .whitespaces)
-        if let path, FileManager.default.isExecutableFile(atPath: path) {
-            cachedPath = path
-            return path
-        }
-        return nil
-    }
-
-    // MARK: Prompts
-
-    /// The language is repeated in the request itself: a smaller model otherwise tends
-    /// to answer in the language of the message it was just sent.
+/// Shared prompts and CLI discovery utilities across all providers.
+enum AIPrompts {
     static var firstPrompt: String {
         "This is the region of my screen I just circled. Answer in \(AppSettings.shared.replyLanguageName)."
     }
 
-    private static var systemPrompt: String {
+    static var systemPrompt: String {
         let language = AppSettings.shared.replyLanguageName
-        // A language picked in Settings is a firm choice; the system language is only a default.
         let languageRule = AppSettings.shared.language == "system"
-            ? "Reply in \(language), unless the user writes a follow-up in another language."
+            ? """
+            Default to \(language) for automatic/empty prompts. Whenever the user writes a question \
+            or follow-up in a specific language (for example English or Czech), adapt and reply in \
+            the exact language the user wrote in (English → English, Czech → Czech), unless they \
+            explicitly ask to translate into another language. Keep code, commands, proper names and \
+            text quoted from the screen as they are.
+            """
             : """
-            Always reply in \(language), whatever language the screenshot, the user's messages or \
-            any search results are in. Switch only when the user explicitly asks for another language, \
-            for example a translation into it. Keep code, commands, proper names and text quoted from \
-            the screen as they are.
+            Default to \(language). If the user explicitly writes a question in another language \
+            (for example English when set to Czech, or Czech when set to English) or asks for a \
+            translation, match the language they wrote in or requested. Keep code, commands, proper \
+            names and text quoted from the screen as they are.
             """
         return """
         You are Circle to Search, a visual assistant built into macOS. The user circled a region of \
@@ -107,9 +62,8 @@ final class ClaudeSession {
         - Lead with the answer. No preamble, no restating the question, no closing remarks or \
         offers of more help. Do not describe the screenshot or mention that it is one.
         - Plain text for short answers. Use **bold** for the key result, bullets only for real \
-        lists, fenced blocks only for code. No headings, no tables, no LaTeX: write math with \
-        plain Unicode characters (x², √, ·, ≤, π).
-        - You can search the web, but do it only when the user explicitly asks you to search or \
+        lists, fenced blocks only for code. No LaTeX: write math with plain Unicode characters (x², √, ·, ≤, π).
+        - If you have web search available, use it only when the user explicitly asks you to search or \
         look something up. Otherwise answer from the image alone. After a search, stay brief and \
         give the sources as Markdown links.
         - If the region is unreadable or ambiguous, say so in one short sentence or ask one short question.
@@ -117,40 +71,140 @@ final class ClaudeSession {
         """
     }
 
-    // MARK: Lifecycle
+    static func resumePrompt(for earlier: [(isUser: Bool, text: String)], question: String) -> String {
+        guard !earlier.isEmpty else { return question }
+        let transcript = earlier.map { ($0.isUser ? "User: " : "Assistant: ") + $0.text }.joined(separator: "\n\n")
+        return "Earlier in this conversation about the attached screenshot:\n\n\(transcript)\n\nNow answer this: \(question)"
+    }
+}
 
-    /// Launches `claude` and sends the screenshot with `prompt` as the first message.
-    func start(image: Data, prompt: String = ClaudeSession.firstPrompt) {
+enum CLILocator {
+    private static var cache: [String: String] = [:]
+    private static let lock = NSLock()
+
+    static func locate(_ binary: String) -> String? {
+        lock.lock()
+        let cached = cache[binary]
+        lock.unlock()
+        if let cached, FileManager.default.isExecutableFile(atPath: cached) { return cached }
+
+        let home = NSHomeDirectory()
+        let candidates = [
+            "\(home)/.local/bin/\(binary)",
+            "\(home)/.\(binary)/local/\(binary)",
+            "/opt/homebrew/bin/\(binary)",
+            "/usr/local/bin/\(binary)",
+            "\(home)/.npm-global/bin/\(binary)",
+            "\(home)/.bun/bin/\(binary)",
+            "\(home)/.cargo/bin/\(binary)",
+        ]
+        if let hit = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
+            lock.lock(); cache[binary] = hit; lock.unlock()
+            return hit
+        }
+
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        shell.arguments = ["-lic", "command -v \(binary)"]
+        let out = Pipe()
+        shell.standardOutput = out
+        shell.standardError = FileHandle.nullDevice
+        shell.standardInput = FileHandle.nullDevice
+        guard (try? shell.run()) != nil else { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        shell.waitUntilExit()
+        let path = String(decoding: data, as: UTF8.self)
+            .split(whereSeparator: \.isNewline).last.map(String.init)?
+            .trimmingCharacters(in: .whitespaces)
+        if let path, FileManager.default.isExecutableFile(atPath: path) {
+            lock.lock(); cache[binary] = path; lock.unlock()
+            return path
+        }
+        return nil
+    }
+
+    static func shellEnvironment() -> [String: String] {
+        var environment = ProcessInfo.processInfo.environment
+        let extraPath = [
+            "\(NSHomeDirectory())/.local/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "\(NSHomeDirectory())/.npm-global/bin",
+            "\(NSHomeDirectory())/.bun/bin",
+        ].joined(separator: ":")
+        environment["PATH"] = extraPath + ":" + (environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+        return environment
+    }
+}
+
+// MARK: - Claude Code CLI Session
+
+/// One conversation with the local `claude` CLI about one screenshot.
+///
+/// The CLI runs headless (`-p`) with JSON streaming in both directions. The image
+/// goes in as a base64 content block on stdin, and the process stays alive while
+/// the popover is open so follow-ups are instant.
+final class ClaudeSession: AISession {
+    let provider: AIProvider = .claudeCLI
+    let model: String
+    let effort: String
+
+    var onDelta: ((String) -> Void)?
+    var onStatus: ((String?) -> Void)?
+    var onTurnEnd: (() -> Void)?
+    var onError: ((String) -> Void)?
+
+    private(set) var isStarted = false
+    var isRunning: Bool { process?.isRunning == true }
+
+    private var process: Process?
+    private var stdin: FileHandle?
+    private var buffer = Data()
+    private var stderrTail = ""
+    private var turnOpen = false
+    private var turnHasText = false
+    private var messageHasText = false
+    private var stopReason: String?
+    private var terminated = false
+    private var cancelled = false
+    private let writeQueue = DispatchQueue(label: "circle-to-search.claude-stdin")
+
+    init(model: String = AppSettings.shared.model, effort: String = AppSettings.shared.effort) {
+        self.model = model
+        self.effort = effort
+    }
+
+    static func locateCLI() -> String? { CLILocator.locate("claude") }
+    static var firstPrompt: String { AIPrompts.firstPrompt }
+
+    func start(image: Data, prompt: String = AIPrompts.firstPrompt) {
         isStarted = true
+        terminated = false
+        cancelled = false
         guard let cli = Self.locateCLI() else {
-            onError?("The `claude` command was not found. Install Claude Code, then try again.")
+            onError?("The `claude` command was not found. Install Claude Code or switch providers in the model menu.")
             return
         }
 
-        let settings = AppSettings.shared
         let process = Process()
         process.executableURL = URL(fileURLWithPath: cli)
         process.arguments = [
             "-p",
-            "--model", settings.model,
-            "--effort", settings.effort,
+            "--model", model,
+            "--effort", effort,
             "--input-format", "stream-json",
             "--output-format", "stream-json",
             "--verbose",
             "--include-partial-messages",
-            "--tools", "WebSearch",         // nothing that can read or change this Mac
+            "--tools", "WebSearch",
             "--allowedTools", "WebSearch",
-            "--safe-mode",                  // skip plugins, hooks, MCP servers and CLAUDE.md for a fast start
+            "--safe-mode",
             "--strict-mcp-config",
             "--disable-slash-commands",
-            "--no-session-persistence",     // keep these one-off chats out of `claude --resume`
-            "--system-prompt", Self.systemPrompt,
+            "--no-session-persistence",
+            "--system-prompt", AIPrompts.systemPrompt,
         ]
-
-        var environment = ProcessInfo.processInfo.environment
-        let extraPath = ["\(NSHomeDirectory())/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"].joined(separator: ":")
-        environment["PATH"] = extraPath + ":" + (environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
-        process.environment = environment
+        process.environment = CLILocator.shellEnvironment()
         process.currentDirectoryURL = ScreenCapture.tempDirectory
 
         let input = Pipe(), output = Pipe(), errors = Pipe()
@@ -180,7 +234,6 @@ final class ClaudeSession {
         }
         process.terminationHandler = { [weak self] finished in
             let status = finished.terminationStatus
-            // Let any output still in the pipe drain before deciding this was a failure.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self?.processExited(status: status) }
         }
 
@@ -202,14 +255,30 @@ final class ClaudeSession {
 
     func ask(_ question: String) {
         guard let process, process.isRunning else {
-            onError?("The Claude session has ended. Circle the area again to start a new one.")
+            onError?("The Claude session has ended.")
             return
         }
         send(content: [["type": "text", "text": question]])
     }
 
+    func cancelCurrentTurn() {
+        guard turnOpen else { return }
+        turnOpen = false
+        cancelled = true
+        onStatus?(nil)
+        // Terminating the headless subprocess stops token generation immediately.
+        // The next follow-up will seamlessly start a fresh session with the transcript.
+        if let process, process.isRunning { process.terminate() }
+        try? stdin?.close()
+        stdin = nil
+        process = nil
+        isStarted = false
+        onTurnEnd?()
+    }
+
     func terminate() {
         terminated = true
+        turnOpen = false
         onDelta = nil
         onStatus = nil
         onTurnEnd = nil
@@ -228,11 +297,11 @@ final class ClaudeSession {
         data.append(0x0A)
         turnOpen = true
         turnHasText = false
-        // A screenshot is a few megabytes of base64; never block the main thread on the pipe.
         writeQueue.async { try? stdin.write(contentsOf: data) }
     }
 
-    private func consume(_ data: Data) {
+    func consume(_ data: Data) {
+        guard !terminated, !cancelled else { return }
         buffer.append(data)
         while let newline = buffer.firstIndex(of: 0x0A) {
             let line = buffer.subdata(in: buffer.startIndex..<newline)
@@ -242,7 +311,7 @@ final class ClaudeSession {
         }
     }
 
-    private func handle(_ event: [String: Any]) {
+    func handle(_ event: [String: Any]) {
         switch event["type"] as? String {
         case "stream_event":
             guard let inner = event["event"] as? [String: Any] else { return }
@@ -251,13 +320,11 @@ final class ClaudeSession {
                 messageHasText = false
                 stopReason = nil
             case "content_block_start":
-                // A tool call means the answer is not finished: say what is happening meanwhile.
                 guard let block = inner["content_block"] as? [String: Any], block["type"] as? String == "tool_use" else { return }
                 onStatus?(block["name"] as? String == "WebSearch" ? "Searching the web…" : "Working…")
             case "content_block_delta":
                 guard let delta = inner["delta"] as? [String: Any], delta["type"] as? String == "text_delta",
                       let text = delta["text"] as? String, !text.isEmpty else { return }
-                // Text written before and after a search arrives as separate messages; keep them apart.
                 if turnHasText, !messageHasText { onDelta?("\n\n") }
                 if !messageHasText { onStatus?(nil) }
                 messageHasText = true
@@ -266,8 +333,6 @@ final class ClaudeSession {
             case "message_delta":
                 stopReason = (inner["delta"] as? [String: Any])?["stop_reason"] as? String
             case "message_stop":
-                // The final `result` event trails by a second or two; once Claude stops for any
-                // reason other than a tool call, the answer is already complete.
                 if turnOpen, turnHasText, stopReason != "tool_use" { endTurn() }
             default:
                 break

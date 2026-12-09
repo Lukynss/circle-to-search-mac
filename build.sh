@@ -36,8 +36,11 @@ plutil -insert CTSDirty -bool "$DIRTY" "$PLIST"
 plutil -insert CTSRepository -string "$REPO" "$PLIST"
 plutil -insert CTSSourceDirectory -string "$PWD" "$PLIST"
 
+SDK_PATH="$(xcrun --show-sdk-path)"
+
 echo "Compiling…"
 swiftc -O -swift-version 5 \
+    -sdk "$SDK_PATH" \
     -target "$(uname -m)-apple-macos14.0" \
     -o "$BIN" Sources/*.swift
 
@@ -79,9 +82,24 @@ case "${1:-}" in
         open "/Applications/Circle to Search.app"
         echo "Installed to /Applications and launched."
         ;;
+    test)
+        echo "Running unit tests…"
+        TEST_BIN="build/CircleToSearchTests"
+        TEST_SOURCES=()
+        for f in Sources/*.swift; do
+            [ "$(basename "$f")" = "main.swift" ] && continue
+            TEST_SOURCES+=("$f")
+        done
+        swiftc -swift-version 5 \
+            -sdk "$SDK_PATH" \
+            -target "$(uname -m)-apple-macos14.0" \
+            -o "$TEST_BIN" "${TEST_SOURCES[@]}" Tests/RunTests.swift
+        "$TEST_BIN"
+        rm -f "$TEST_BIN"
+        ;;
     "") ;;
     *)
-        echo "Unknown command: $1 (use run, demo or install)" >&2
+        echo "Unknown command: $1 (use run, demo, install or test)" >&2
         exit 1
         ;;
 esac

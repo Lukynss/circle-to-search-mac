@@ -7,28 +7,21 @@ enum Permissions {
     static var accessibility: Bool { AXIsProcessTrusted() }
     static var screenRecording: Bool { CGPreflightScreenCaptureAccess() }
 
-    /// Shows the system prompt (first time only) and opens the matching Settings pane.
     static func requestAccessibility() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
         open(pane: "Privacy_Accessibility")
     }
 
-    /// The first call makes macOS show its own prompt and add the app to the
-    /// "Screen & System Audio Recording" list. Later calls are silent, so from the
-    /// second click on we take the user to that list ourselves.
     static func requestScreenRecording() {
         let key = "askedScreenRecording"
         let askedBefore = UserDefaults.standard.bool(forKey: key)
         UserDefaults.standard.set(true, forKey: key)
         if CGRequestScreenCaptureAccess() { return }
-        // Touching ScreenCaptureKit registers the app with the privacy database even
-        // when the prompt above was suppressed.
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { _, _ in }
         if askedBefore { open(pane: "Privacy_ScreenCapture") }
     }
 
-    /// Lets the user drag the app straight into a privacy list if it is not there yet.
     static func revealApp() {
         NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
     }
@@ -50,20 +43,32 @@ enum Permissions {
 final class PermissionsModel: ObservableObject {
     @Published var accessibility = Permissions.accessibility
     @Published var screenRecording = Permissions.screenRecording
-    @Published var cliPath: String?
-    /// Screen Recording was missing at launch and only takes effect after a restart.
+    @Published var detectedCLIs: [String] = []
+    @Published var hasAnyBackend = false
     @Published var needsRelaunch = false
 
     private let screenRecordingAtLaunch = Permissions.screenRecording
     private var timer: Timer?
 
-    var allGranted: Bool { accessibility && screenRecording && cliPath != nil }
+    var allGranted: Bool { accessibility && screenRecording && hasAnyBackend }
 
     func startPolling() {
         refresh()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let path = ClaudeSession.locateCLI()
-            DispatchQueue.main.async { self?.cliPath = path }
+            var found: [String] = []
+            if ClaudeSession.locateCLI() != nil { found.append("claude") }
+            if CodexCLISession.locateCLI() != nil { found.append("codex") }
+            if GeminiCLISession.locateCLI() != nil { found.append("gemini") }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.detectedCLIs = found
+                let settings = AppSettings.shared
+                let hasAPI = !settings.resolvedAPIKey(for: .anthropicAPI).isEmpty
+                    || !settings.resolvedAPIKey(for: .openaiAPI).isEmpty
+                    || !settings.resolvedAPIKey(for: .geminiAPI).isEmpty
+                    || settings.provider == .ollama
+                self.hasAnyBackend = !found.isEmpty || hasAPI
+            }
         }
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
@@ -85,13 +90,17 @@ final class PermissionsModel: ObservableObject {
 
 struct PermissionsView: View {
     @ObservedObject var model: PermissionsModel
+    @ObservedObject var settings = AppSettings.shared
     var onDone: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Circle to Search").font(.system(size: 20, weight: .semibold))
-                Text("Hold \(AppSettings.shared.triggerLabel), move the pointer around anything on screen, let go, and Claude answers right next to it.")
+                Text(L10n.t(
+                    "Hold \(settings.triggerLabel), move the pointer around anything on screen, let go, preview the crop, and ask any AI model right next to it.",
+                    cs: "Podrž \(settings.triggerLabel), zakroužkuj cokoliv na obrazovce, pusť, prohlédni si náhled a zeptej se libovolné AI hned vedle."
+                ))
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -99,18 +108,32 @@ struct PermissionsView: View {
 
             VStack(spacing: 0) {
                 row(granted: model.accessibility,
-                    title: "Accessibility",
-                    detail: "Detects the \(AppSettings.shared.triggerLabel) key and follows the pointer while you hold it.",
-                    action: model.accessibility ? nil : ("Grant…", Permissions.requestAccessibility))
+                    title: L10n.t("Accessibility", cs: "Zpřístupnění (Accessibility)"),
+                    detail: L10n.t(
+                        "Detects the \(settings.triggerLabel) trigger key and follows the pointer while you hold it.",
+                        cs: "Sleduje klávesu \(settings.triggerLabel) a pohyb kurzoru při jejím podržení."
+                    ),
+                    action: model.accessibility ? nil : (L10n.t("Grant…", cs: "Povolit…"), Permissions.requestAccessibility))
                 Divider().padding(.leading, 44)
                 row(granted: model.screenRecording,
-                    title: "Screen & System Audio Recording",
-                    detail: "Captures only the region you circle, at the moment you release.",
-                    action: model.screenRecording ? nil : ("Grant…", Permissions.requestScreenRecording))
+                    title: L10n.t("Screen & System Audio Recording", cs: "Záznam obrazovky"),
+                    detail: L10n.t(
+                        "Captures only the region you circle, at the moment you release.",
+                        cs: "Zachytí pouze oblast, kterou zakroužkuješ, ve chvíli kdy klávesu pustíš."
+                    ),
+                    action: model.screenRecording ? nil : (L10n.t("Grant…", cs: "Povolit…"), Permissions.requestScreenRecording))
                 Divider().padding(.leading, 44)
-                row(granted: model.cliPath != nil,
-                    title: "Claude Code",
-                    detail: model.cliPath ?? "The `claude` command was not found. Install Claude Code and sign in.",
+                row(granted: model.hasAnyBackend,
+                    title: L10n.t("AI Providers", cs: "AI Provideři"),
+                    detail: model.detectedCLIs.isEmpty
+                        ? L10n.t(
+                            "No CLI found (`claude`, `codex`, `gemini`). Install one or add an API key / Ollama URL in Settings.",
+                            cs: "Žádné CLI nenalezeno (`claude`, `codex`, `gemini`). Nainstaluj jedno nebo přidej API klíč / Ollama URL v Nastavení."
+                        )
+                        : L10n.t(
+                            "Detected CLIs: \(model.detectedCLIs.joined(separator: ", ")) (+ direct APIs & Ollama in Settings)",
+                            cs: "Nalezená CLI: \(model.detectedCLIs.joined(separator: ", ")) (+ přímá API & Ollama v Nastavení)"
+                        ),
                     action: nil)
             }
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.04)))
@@ -118,16 +141,16 @@ struct PermissionsView: View {
 
             HStack {
                 if model.needsRelaunch {
-                    Text("Screen Recording takes effect after a restart.")
+                    Text(L10n.t("Screen Recording takes effect after a restart.", cs: "Záznam obrazovky se aktivuje po restartu aplikace."))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 } else if !model.accessibility || !model.screenRecording {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Turn on Circle to Search in System Settings.")
+                        Text(L10n.t("Turn on Circle to Search in System Settings.", cs: "Zapni Circle to Search v Nastavení systému."))
                         HStack(spacing: 3) {
-                            Text("Not in the list?")
-                            Button("Show the app", action: Permissions.revealApp).buttonStyle(.link)
-                            Text("and drag it in.")
+                            Text(L10n.t("Not in the list?", cs: "Není v seznamu?"))
+                            Button(L10n.t("Show the app", cs: "Zobrazit aplikaci"), action: Permissions.revealApp).buttonStyle(.link)
+                            Text(L10n.t("and drag it in.", cs: "a přetáhni ji tam."))
                         }
                     }
                     .font(.system(size: 12))
@@ -135,14 +158,14 @@ struct PermissionsView: View {
                 }
                 Spacer()
                 if model.needsRelaunch {
-                    Button("Relaunch", action: Permissions.relaunch).keyboardShortcut(.defaultAction)
+                    Button(L10n.t("Relaunch", cs: "Restartovat"), action: Permissions.relaunch).keyboardShortcut(.defaultAction)
                 } else {
-                    Button(model.allGranted ? "Done" : "Later", action: onDone).keyboardShortcut(.defaultAction)
+                    Button(model.allGranted ? L10n.t("Done", cs: "Hotovo") : L10n.t("Later", cs: "Později"), action: onDone).keyboardShortcut(.defaultAction)
                 }
             }
         }
         .padding(22)
-        .frame(width: 460)
+        .frame(width: 480)
     }
 
     private func row(granted: Bool, title: String, detail: String, action: (String, () -> Void)?) -> some View {

@@ -1,17 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Keeps the app on the newest version of its GitHub repository.
-///
-/// `build.sh` stamps every build with the git commit it was made from and the
-/// repository it belongs to. At launch (and every few hours) the app asks GitHub
-/// how many commits that commit is behind the default branch. If it is behind, the
-/// gesture is switched off and an "Update required" window stays up until the
-/// source has been pulled and rebuilt, which the window can do with one click.
-///
-/// The check is deliberately forgiving in every other case: builds from modified
-/// or unpushed source are treated as development builds, and if GitHub cannot be
-/// reached the app simply carries on.
+/// Checks whether this build is behind its GitHub repository and offers a one-click
+/// update, without ever blocking or disabling the app.
 final class Updater: ObservableObject {
     static let shared = Updater()
 
@@ -19,7 +10,7 @@ final class Updater: ObservableObject {
         case unknown
         case current
         case development
-        case required(behind: Int)
+        case available(behind: Int)
     }
 
     @Published private(set) var state: State = .unknown
@@ -43,7 +34,6 @@ final class Updater: ObservableObject {
         let info = Bundle.main.infoDictionary ?? [:]
         var commit = info["CTSCommit"] as? String ?? ""
         var dirty = info["CTSDirty"] as? Bool ?? false
-        // `--commit <sha>` pretends to be an older build; used to exercise the update flow.
         let arguments = CommandLine.arguments
         if let index = arguments.firstIndex(of: "--commit"), index + 1 < arguments.count {
             commit = arguments[index + 1]
@@ -61,12 +51,16 @@ final class Updater: ObservableObject {
         return String(commit.prefix(7)) + (isDirty ? " (modified)" : "")
     }
 
-    var isUpdateRequired: Bool {
-        if case .required = state { return true }
+    var hasUpdate: Bool {
+        if case .available = state { return true }
         return false
     }
 
-    /// Pulling and rebuilding needs the original clone to still be where it was built.
+    var behindCount: Int {
+        if case .available(let behind) = state { return behind }
+        return 0
+    }
+
     var canUpdateAutomatically: Bool {
         guard let sourceDirectory else { return false }
         let files = FileManager.default
@@ -111,17 +105,15 @@ final class Updater: ObservableObject {
                 self.isChecking = false
                 switch status {
                 case 200:
-                    // base = this build, head = the default branch: "ahead_by" is how far we are behind.
                     let behind = body?["ahead_by"] as? Int ?? 0
                     if behind > 0 {
-                        self.finish(.required(behind: behind), note: "\(behind) newer commit\(behind == 1 ? "" : "s") on GitHub.")
+                        self.finish(.available(behind: behind), note: "\(behind) newer commit\(behind == 1 ? "" : "s") available on GitHub.")
                     } else {
                         self.finish(.current, note: "You have the newest version.")
                     }
                 case 404:
-                    self.finish(.development, note: "This build is not on GitHub (local or unpushed changes).")
+                    self.finish(.development, note: "Local or unpushed build.")
                 default:
-                    // Offline or rate-limited: never lock anyone out because of that.
                     if userInitiated { self.statusNote = "Could not reach GitHub. Try again later." }
                 }
             }
@@ -137,8 +129,6 @@ final class Updater: ObservableObject {
 
     // MARK: Updating
 
-    /// Runs `git pull` and the build script in the original clone. The build script
-    /// quits this app and launches the new one, so on success this never returns.
     func updateNow() {
         guard canUpdateAutomatically, !isUpdating, let sourceDirectory else { return }
         isUpdating = true
@@ -146,8 +136,6 @@ final class Updater: ObservableObject {
         log = ""
         FileManager.default.createFile(atPath: logURL.path, contents: nil)
 
-        // Output goes to a file rather than a pipe so the script keeps running after
-        // the build script has quit this app.
         let script = "cd \(Self.quote(sourceDirectory)) && git pull --ff-only && \(buildCommand)"
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
@@ -161,8 +149,6 @@ final class Updater: ObservableObject {
                 self.logTimer?.invalidate()
                 self.isUpdating = false
                 self.updateFailed = status != 0
-                // The build script normally quits this copy and opens the new one. If
-                // this copy is somehow still here after a successful build, swap it out.
                 if status == 0 { self.relaunch() }
             }
         }
@@ -191,16 +177,12 @@ final class Updater: ObservableObject {
     }
 }
 
-// MARK: - Window
+// MARK: - Window (Optional & Closable)
 
 struct UpdateView: View {
     @ObservedObject var updater = Updater.shared
     @State private var copied = false
-
-    private var behind: Int {
-        if case .required(let behind) = updater.state { return behind }
-        return 0
-    }
+    var onClose: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -209,9 +191,8 @@ struct UpdateView: View {
                     .font(.system(size: 34))
                     .foregroundStyle(Color.accentColor)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Update required").font(.system(size: 17, weight: .semibold))
-                    Text("A newer version of Circle to Search is on GitHub (\(behind) commit\(behind == 1 ? "" : "s") ahead of yours). "
-                        + "The gesture is switched off until this copy is updated.")
+                    Text("Update available").font(.system(size: 17, weight: .semibold))
+                    Text("A newer version of Circle to Search is on GitHub (\(updater.behindCount) commit\(updater.behindCount == 1 ? "" : "s") ahead of yours).")
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -263,7 +244,7 @@ struct UpdateView: View {
                     Text("Pulling and rebuilding…").font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Quit") { NSApp.terminate(nil) }
+                Button("Later", action: onClose)
                 if updater.canUpdateAutomatically {
                     Button(updater.updateFailed ? "Try Again" : "Update Now") { updater.updateNow() }
                         .keyboardShortcut(.defaultAction)
@@ -287,13 +268,11 @@ final class UpdateWindowController {
 
     func show() {
         if window == nil {
-            let host = NSHostingController(rootView: UpdateView())
+            let host = NSHostingController(rootView: UpdateView { [weak self] in self?.close() })
             let window = NSWindow(contentViewController: host)
-            // No close button: the only ways out are updating or quitting.
-            window.styleMask = [.titled, .fullSizeContentView]
+            window.styleMask = [.titled, .closable, .fullSizeContentView]
             window.titlebarAppearsTransparent = true
             window.title = ""
-            window.level = .floating
             window.isReleasedWhenClosed = false
             window.center()
             self.window = window

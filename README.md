@@ -1,38 +1,38 @@
 # Circle to Search for macOS
 
-A menu bar utility that lets you circle anything on screen and get an answer from
-Claude right next to it. It talks to the local [Claude Code](https://claude.com/claude-code)
-CLI, so it uses the account you are already signed in to.
+A menu bar utility that lets you circle anything on screen, preview the crop, choose
+any AI model, and get an answer right next to it. Works out of the box with local CLIs
+(**Claude Code**, **Codex CLI**, **Gemini CLI**) as well as direct APIs (**Anthropic**,
+**OpenAI**, **Google Gemini**, and **Ollama / OpenAI-compatible** local servers).
 
 ## How it works
 
-1. Hold **§** and move the pointer around something. No click needed.
-2. Let go of **§**. The lasso snaps into a frame and that region is captured.
-3. A small popover appears beside the frame and streams Claude's answer.
+1. Hold **§** and move the pointer around something. Hold **Shift** while dragging for a crisp rectangle.
+2. Let go of **§**. The selection snaps into a high-contrast frame and that region is captured.
+3. A popover appears beside the frame with a **preview of the captured screenshot** first:
+   - Press **Enter** on an empty box for a quick automatic answer, or type your own question first.
+   - Switch **AI provider / model / effort** right inside the popover header.
+   - Copy or save the screenshot, or run local **Copy text** OCR without calling AI at all.
 
 Double-tap **§** instead to capture the whole window under the pointer.
 
-A quick tap of § still types §, and Shift, ⌘, ⌃ or ⌥ with § are left alone.
-**Esc** cancels a lasso in progress.
+A quick tap of § still types §, and modifiers are left alone (or can be used in a custom shortcut).
+**Esc** cancels a lasso, stops streaming generation, or closes the popover.
 
 ### In the popover
 
-- **Quick actions**: Translate, Explain, Summarize and Search web ask Claude with
-  one click. **Copy text** reads the text in the capture on your Mac, without
-  Claude, and puts it on the clipboard.
-- **Follow-up**: type a question about the same screenshot.
-- **Pin** keeps the popover open when you click elsewhere. Otherwise **Esc** or a
-  click outside closes it.
-- **Copy** copies the last answer.
-
-Answers are short by default, and Claude searches the web only when you ask it to.
+- **Model & Provider selector**: switch between Claude Code, Codex CLI, Gemini CLI, Anthropic API, OpenAI API, Gemini API, or Ollama/Custom directly in the header.
+- **Screenshot preview**: inspect the crop, expand/collapse it, copy image (`⌘⇧I`), or save PNG.
+- **Quick actions** (`⌘1`–`⌘5`): customizable chips (Translate, Explain, Summarize, Search web, plus your own prompts in Settings) and on-device **Copy text** OCR (`⌘⇧C`).
+- **Stop & Retry**: cancel streaming mid-answer or retry on error without re-circling.
+- **Pin** (`⌘P`) keeps popovers open even when you circle new regions (supports multiple pinned popovers).
+- **Wider view** toggles between compact (`440pt`) and wide (`600pt`) layout for code & tables.
 
 ### In the menu bar
 
-- **Recent** reopens one of the last 12 answers, and you can keep asking about it.
-- **Settings…** sets the answer language, model and effort (Claude Haiku 5.5 at
-  medium effort by default), the trigger key, double-tap, haptic feedback and
-  launch at login.
+- **Capture Region / Lasso / Quick OCR** triggers captures directly from the menu.
+- **Recent** reopens past answers (optionally persisted across restarts), and you can keep asking about them.
+- **Settings…** configures Workflow (preview-before-send vs instant), AI Providers & API keys, custom Quick Actions, trigger key/combo, double-tap, haptics, and launch at login.
 
 ## Requirements
 
@@ -54,6 +54,7 @@ Other commands:
 | `./build.sh run` | Build, then launch |
 | `./build.sh demo` | Build, then play a scripted lasso and Claude round-trip (needs no permissions) |
 | `./build.sh install` | Build, copy to `/Applications`, launch from there |
+| `./build.sh test` | Build and run the unit test suite |
 
 On first launch the app asks for two permissions in System Settings → Privacy & Security:
 
@@ -95,7 +96,7 @@ sends GitHub the commit hash of your build and nothing else.
 | `EventTap.swift` | Global key and pointer listener, gesture state machine |
 | `Overlay.swift`, `TrailView.swift` | Transparent overlay windows and all drawing and animation |
 | `ScreenCapture.swift` | Region capture with ScreenCaptureKit |
-| `ClaudeSession.swift` | Runs the `claude` CLI and parses its streamed output |
+| `ClaudeSession.swift`, `AIProviders.swift` | `AISession` protocol + Claude/Codex/Gemini CLIs and direct Anthropic/OpenAI/Gemini/Ollama streaming APIs |
 | `ResultPanel.swift`, `Markdown.swift` | The answer popover and its Markdown renderer |
 | `Permissions.swift` | First-launch permission guide |
 | `Settings.swift` | Preferences and the settings window |
